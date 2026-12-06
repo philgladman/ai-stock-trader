@@ -36,9 +36,13 @@ def download_bars(
 
     bad = [t for t in tickers if not t.replace(".", "").isalnum()]
     if bad:
-        raise ValueError(f"Alpaca has no index/futures data for {bad}; use a proxy with its own alias")
+        raise ValueError(
+            f"Alpaca has no index/futures data for {bad}; use a proxy with its own alias"
+        )
 
-    client = StockHistoricalDataClient(os.environ["ALPACA_API_KEY"], os.environ["ALPACA_SECRET_KEY"])
+    client = StockHistoricalDataClient(
+        os.environ["ALPACA_API_KEY"], os.environ["ALPACA_SECRET_KEY"]
+    )
     end_dt = datetime.combine(end, datetime.min.time()) if end else datetime.now()
     start_dt = (
         datetime.combine(start, datetime.min.time())
