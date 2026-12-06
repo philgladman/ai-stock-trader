@@ -1,0 +1,8 @@
+path
+.venv
+*.joblib
+.DS_Store
+.env
+__pycache__/
+/*_features_macro.csv
+/trained_models/
