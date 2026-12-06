@@ -10,8 +10,8 @@ __pycache__/
 .ruff_cache/
 
 # Generated data and model artifacts (rebuild with the `trader` CLI)
-data/
-artifacts/
+/data/
+/artifacts/
 *.joblib
 /*_features_macro.csv
 /trained_models/

@@ -1,0 +1,162 @@
+"""Typed configuration, loaded from YAML (see ``configs/``)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import date
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+DEFAULT_CONTEXT: dict[str, str] = {
+    "spy": "SPY",
+    "vix": "^VIX",
+    "oil": "CL=F",
+    "dxy": "DX-Y.NYB",
+    "msft": "MSFT",
+    "amzn": "AMZN",
+    "tsla": "TSLA",
+    "googl": "GOOGL",
+    "meta": "META",
+    "jpm": "JPM",
+    "nflx": "NFLX",
+    "dis": "DIS",
+}
+
+# The 20 columns from the original build script, with the cumulative `vwap_ratio`
+# replaced by a rolling 20-day VWAP ratio. NOTE: the original list appears to have
+# been chosen with test-set feature importance, so results on it are optimistic.
+LEGACY_20_FEATURES: list[str] = [
+    "vwap_ratio_20",
+    "jpm_vol_20d",
+    "googl_vol_20d",
+    "meta_ma200_ratio",
+    "macd_hist",
+    "ma_ratio_50_200",
+    "dis_ma50_ratio",
+    "nflx_ma50_ratio",
+    "vix_zscore",
+    "msft_vol_20d",
+    "tsla_vol_20d",
+    "oil_5d_pct_change",
+    "dxy_5d_pct_change",
+    "rsi_7",
+    "rsi_14",
+    "stoch_d",
+    "cci_20",
+    "body_ratio",
+    "dis_5d_pct_change",
+    "amzn_vol_20d",
+]
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class DataConfig(_Strict):
+    source: Literal["yahoo", "alpaca"] = "yahoo"
+    period: str = "10y"
+    start: date | None = None
+    end: date | None = None
+    cache_dir: Path = Path("data/raw")
+    # Max consecutive target-calendar days a context series may be forward-filled
+    # (e.g. futures holidays). Forward-fill only ever uses past values.
+    max_ffill_days: int = Field(default=5, ge=0)
+
+
+class FeatureConfig(_Strict):
+    context: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_CONTEXT))
+    columns: list[str] = Field(default_factory=lambda: list(LEGACY_20_FEATURES))
+
+
+class LabelConfig(_Strict):
+    horizon: int = Field(default=20, ge=1)
+    buy_threshold: float = 0.01
+    sell_threshold: float = -0.005
+
+    @model_validator(mode="after")
+    def _check_thresholds(self) -> LabelConfig:
+        if self.sell_threshold >= self.buy_threshold:
+            raise ValueError("sell_threshold must be below buy_threshold")
+        return self
+
+    @property
+    def span(self) -> int:
+        """Bars after t whose prices a label at t depends on (entry open t+1 .. exit open t+1+h)."""
+        return self.horizon + 1
+
+
+class CVConfig(_Strict):
+    n_splits: int = Field(default=5, ge=1)
+    min_train_fraction: float = Field(default=0.6, gt=0, lt=1)
+    # Gap (in bars) between the last training row and the first test row. Must be
+    # >= label span; defaults to exactly the label span.
+    embargo: int | None = Field(default=None, ge=0)
+    # Most recent bars kept as a locked holdout, scored only by `trader holdout`.
+    holdout_bars: int = Field(default=252, ge=0)
+
+
+class BacktestConfig(_Strict):
+    initial_cash: float = Field(default=10_000.0, gt=0)
+    position_fraction: float = Field(default=1.0, gt=0, le=1)
+    commission_bps: float = Field(default=5.0, ge=0)
+    slippage_bps: float = Field(default=5.0, ge=0)
+    exit_rule: Literal["time", "signal", "time_or_signal"] = "time"
+    risk_free_rate: float = Field(default=0.0, ge=0)
+    n_random: int = Field(default=100, ge=0)
+    seed: int = 42
+
+
+class ModelConfig(_Strict):
+    name: str = "hgb"
+    params: dict[str, Any] = Field(default_factory=dict)
+    random_state: int = 42
+
+
+class Config(_Strict):
+    tickers: list[str] = Field(default_factory=lambda: ["AAPL"], min_length=1)
+    benchmark: str | None = "SPY"
+    data: DataConfig = Field(default_factory=DataConfig)
+    features: FeatureConfig = Field(default_factory=FeatureConfig)
+    labels: LabelConfig = Field(default_factory=LabelConfig)
+    cv: CVConfig = Field(default_factory=CVConfig)
+    backtest: BacktestConfig = Field(default_factory=BacktestConfig)
+    model: ModelConfig = Field(default_factory=ModelConfig)
+    artifacts_dir: Path = Path("artifacts")
+
+    @model_validator(mode="after")
+    def _check_embargo(self) -> Config:
+        if self.cv.embargo is None:
+            self.cv.embargo = self.labels.span
+        if self.cv.embargo < self.labels.span:
+            raise ValueError(
+                f"cv.embargo ({self.cv.embargo}) must be >= label span "
+                f"(horizon + 1 = {self.labels.span}) or training labels overlap the test window"
+            )
+        return self
+
+    @property
+    def embargo(self) -> int:
+        assert self.cv.embargo is not None
+        return self.cv.embargo
+
+    def experiment_hash(self) -> str:
+        """Stable hash of everything that changes results (paths excluded)."""
+        payload = self.model_dump(
+            mode="json", exclude={"artifacts_dir": True, "data": {"cache_dir"}}
+        )
+        blob = json.dumps(payload, sort_keys=True).encode()
+        return hashlib.sha256(blob).hexdigest()[:12]
+
+
+def load_config(path: str | Path | None = None, **overrides: Any) -> Config:
+    raw: dict[str, Any] = {}
+    if path is not None:
+        with open(path) as fh:
+            raw = yaml.safe_load(fh) or {}
+    raw.update({k: v for k, v in overrides.items() if v is not None})
+    return Config.model_validate(raw)
