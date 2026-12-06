@@ -1,0 +1,35 @@
+# Default experiment: the original AAPL idea, re-run through the honest harness.
+# Every field is optional; see src/trader/config.py for defaults and validation.
+tickers: [AAPL]
+benchmark: SPY
+
+data:
+  source: yahoo        # yahoo | alpaca (needs the alpaca extra + ALPACA_* env vars)
+  period: 10y
+  cache_dir: data/raw
+  max_ffill_days: 5
+
+labels:
+  horizon: 20          # bars held; label = open[t+1] -> open[t+1+20] return
+  buy_threshold: 0.01
+  sell_threshold: -0.005
+
+cv:
+  n_splits: 5
+  min_train_fraction: 0.6
+  # embargo defaults to horizon + 1 and may not be smaller
+  holdout_bars: 252    # ~12 months locked; scored only by `trader holdout`
+
+backtest:
+  initial_cash: 10000
+  position_fraction: 1.0
+  commission_bps: 5    # per side
+  slippage_bps: 5      # per side
+  exit_rule: time      # time | signal | time_or_signal
+  risk_free_rate: 0.0
+  n_random: 100        # exposure-matched random-entry baselines per fold
+
+model:
+  name: hgb            # hgb | logreg | rf | knn
+
+# features.columns defaults to the legacy 20 (rolling VWAP instead of cumulative).

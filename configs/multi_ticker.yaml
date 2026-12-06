@@ -1,0 +1,31 @@
+# Same idea across several large caps, to check the result isn't AAPL-specific.
+# Still a hindsight universe (picked in 2026); a point-in-time universe is Phase 2.
+tickers: [AAPL, MSFT, NVDA, JPM, XOM, JNJ]
+benchmark: SPY
+labels: {horizon: 20, buy_threshold: 0.01, sell_threshold: -0.005}
+cv: {n_splits: 5, min_train_fraction: 0.6, holdout_bars: 252}
+backtest: {commission_bps: 5, slippage_bps: 5, n_random: 100}
+model: {name: hgb}
+features:
+  # A-priori technical + market-context set (no peer stocks), chosen without
+  # looking at results, so it works for any ticker.
+  context: {spy: SPY, vix: "^VIX"}
+  columns:
+    - ret_5d
+    - ret_20d
+    - ma_ratio_5_20
+    - ma_ratio_50_200
+    - close_ma200_ratio
+    - macd_hist_pct
+    - rsi_14
+    - bb_pct
+    - stoch_d
+    - atr_pct
+    - realized_vol_20
+    - vol_ratio
+    - obv_flow_20
+    - vwap_ratio_20
+    - spy_20d_pct_change
+    - spy_ma200_ratio
+    - vix_level
+    - vix_zscore
