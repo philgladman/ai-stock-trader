@@ -4,12 +4,12 @@ Conventions for anyone (human or agent) changing this repo.
 
 ## Workflow
 
-- Work only on feature branches. Open a PR to `main`; Phillip reviews and merges it himself.
+- Work only on feature branches. Open a PR to `main`; the repo owner reviews and merges it.
 - Never push to `main`, never merge, never force-push.
-- Commits must be GPG-signed and show as Verified on GitHub. Author is Phillip Gladman, email `phillipegladman+grok_bot@gmail.com`.
+- Commits must be GPG-signed and show as Verified on GitHub.
 - Use Conventional Commits (`feat:`, `fix:`, `docs:`, `test:`, `ci:`, `refactor:`, `style:`, `build:`) and keep commits small and logical.
-- Ask Phillip before writing to the repo. The token is scoped to this repo only; never print it or any other secret, and never commit `.env`.
-- Never touch Phillip's work GitHub organization.
+- Ask the repo owner before writing to the repo. The token is scoped to this repo only; never print it or any other secret, and never commit `.env`.
+- Never touch the repo owner's work GitHub organization.
 - `main` is protected: pull request required, signed commits required, required checks must be up to date, no force-push, no deletion.
 
 ## CI and tests
@@ -62,4 +62,4 @@ python -m pip install --no-deps -e .          # runtime only: -r requirements.tx
 - Live: `ALPACA_LIVE_API_KEY_ID`, `ALPACA_LIVE_API_SECRET_KEY`
 - Live also requires `trading.mode: live` **and** `ALPACA_ALLOW_LIVE=1` (or `true`/`yes`/`on`). Either gate missing fails loudly. Paper mode never reads the live keys. The old names `ALPACA_API_KEY` and `ALPACA_SECRET_KEY` are not read.
 
-There is no order placement in this phase. Paper trading and live orders come later, and only after Phillip says so.
+There is no order placement in this phase. Paper trading and live orders come later, and only after the repo owner says so.
