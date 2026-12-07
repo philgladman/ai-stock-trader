@@ -2,29 +2,29 @@
 
 Research harness for machine-learning trading signals, built so that a backtest result means something. Phase 1 replaced the original four scripts with one package, one feature library, one backtester and a leak-free evaluation protocol. There is no LLM and no order placement yet. Those come later, and only if the harness shows an edge worth trading.
 
-> **Status:** research only. With the honest protocol and the pre-registered default features, AAPL beat buy-and-hold in this sample, but the same setup trailed on most other tickers and the differences are not statistically meaningful (see [Baseline](#baseline-results)). Don't trade real money on it.
+> **Status:** research only. All results below are **exploratory**: six hand-picked tickers, about 3.3 years of out-of-sample data each, and 30+ logged trials. No configuration passes the bar (DSR ≥ 0.95 vs cash, beats SPY, beats random portfolios at p < 0.05) on a pre-registered test (see [Baseline](#baseline-results)). Don't trade real money on it.
 
 ## Architecture
 
 ```
 src/trader/
   config.py          typed config (pydantic) loaded from configs/*.yaml
-  data/              store.py (Parquet cache + provenance), calendar.py (NYSE sessions), yahoo.py, alpaca.py
+  data/              store.py (Parquet cache + provenance), calendar.py (NYSE sessions), rates.py (T-bill cash rate), yahoo.py, alpaca.py
   features/          technical.py, cross_asset.py, build.py: causal features only
   labels.py          open-to-open forward-return labels matching the fills
   cv.py              purged + embargoed walk-forward, locked holdout
   models.py          model registry; a fresh sklearn pipeline per fold
   dataset.py         features + labels + bars for one ticker
-  backtest/          engine.py (next-open fills), costs.py, metrics.py (incl. PSR / deflated Sharpe)
+  backtest/          ledger.py (one continuous OOS ledger, random portfolios), engine.py (per-window fills), costs.py, metrics.py (incl. PSR / deflated Sharpe)
   evaluate.py        walk-forward, holdout scoring, training + model card, trial log
   tracking.py        MLflow runs for evaluate / holdout / train
   cli.py             `trader` command
 configs/             default.yaml (AAPL, pre-registered features), multi_ticker.yaml, legacy_test_selected.yaml (optimistic)
-tests/               no-look-ahead, calendar/store, labels/CV, fills, DSR, tracking, end-to-end (synthetic, no network)
+tests/               no-look-ahead, calendar/store, cash rate, labels/CV, fills, ledger + nulls, DSR, tracking, end-to-end (synthetic, no network)
 Dockerfile           slim, non-root image with `trader` as the entrypoint
 ```
 
-Data flow: `download bars -> Parquet cache (+ metadata) -> conform target to NYSE sessions -> features (per asset, native calendar) -> as-of align to target sessions -> labels -> purged walk-forward -> backtest vs benchmarks -> report + DSR -> trial log + MLflow`.
+Data flow: `download bars -> Parquet cache (+ metadata) -> conform target to NYSE sessions -> features (per asset, native calendar) -> as-of align to target sessions -> labels -> purged walk-forward (folds pick the model per date) -> one continuous OOS ledger with T-bill cash -> buy-and-hold, SPY, cash and random portfolios through the same ledger -> report + DSR -> trial log + MLflow`.
 
 | Old script | Replacement |
 | --- | --- |
@@ -78,6 +78,10 @@ Generated data (`data/`), results (`artifacts/`) and the MLflow store (`mlruns/`
 
 `trader download` writes one Parquet file per ticker to `data/raw/<source>/1d/<TICKER>.parquet` (for example `data/raw/yahoo/1d/AAPL.parquet`). Each file carries metadata in its Parquet schema: source, interval, adjusted, download time (UTC), row count, first and last date, a content hash and the package version. `trader download` prints it, and every evaluate run records a *data snapshot* hash over all the bars it used, so a result can be traced to the exact data. Files from the old flat layout (`data/raw/AAPL.parquet`) are ignored; run `trader download` once.
 
+### Cash rate
+
+Uninvested cash earns the 3-month Treasury bill rate from FRED series [DTB3](https://fred.stlouisfed.org/series/DTB3) (free, no API key). `trader evaluate` and `trader holdout` refresh it into `data/raw/fred/DTB3.parquet` (with `--offline`, the cache is used). The discount-basis rate is converted to a bond-equivalent yield and accrued on calendar days; cash held from session t-1 to t earns the rate of session t-1. Yahoo `^IRX` is a cross-check (sessions more than `backtest.cash_crosscheck_bps`, default 10 bps, apart are counted and printed) and the fallback if FRED is unreachable and nothing is cached; the report says which source was used. The cash series is part of the data snapshot hash. `backtest.cash: zero` turns it off (tests only).
+
 The traded ticker is conformed to the real NYSE calendar (`exchange_calendars`, `XNYS`): bars on non-session days are dropped and missing sessions are logged, never filled. Context series (SPY, VIX) keep their own calendars and are joined *as of* each NYSE session, using the last value on or before that date and going stale after `max_ffill_days` sessions.
 
 ### Experiment tracking (MLflow)
@@ -114,43 +118,32 @@ These rules are enforced in code and covered by tests. Changing them invalidates
 4. **Labels match execution.** The label at t is `open[t+1+h] / open[t+1] - 1`, the exact return of a trade signalled at close t, filled at the next open and time-exited h bars later. It depends on prices up to t+h+1, the label span.
 5. **Purge and embargo.** In every walk-forward fold, each training label ends before the test window starts, and the gap is at least `embargo` bars. Config validation rejects `embargo < horizon + 1`.
 6. **Locked holdout.** The most recent `holdout_bars` (default 252, about 12 months), plus an embargo before them, are excluded from every fold. `trader holdout` trains on the purged development set and scores the holdout once. Every scoring run is logged in `artifacts/holdout_log.jsonl`, and a second scoring of the same window is refused unless you pass `--force`. Pick features, labels and models on walk-forward results only.
-7. **Realistic fills and costs.** Signals are known at the close and fill at the next open. Costs are `commission_bps` plus `slippage_bps` per side, 5 + 5 by default. A signal on the last bar is never filled. Open positions are sold at the last close, net of costs.
-8. **Benchmarks.** Each fold reports results against target buy-and-hold with the same timing and costs, against SPY buy-and-hold, and against `n_random` exposure-matched random-entry runs. Beating random entry is what shows timing skill rather than just being invested.
-9. **Every trial counts.** Each `trader evaluate` run appends its config, data snapshot and results to `artifacts/trials.jsonl`. With enough configs, something always looks good by luck, so every summary reports the **deflated Sharpe ratio** (Bailey & López de Prado, 2014). `n_trials` is the number of distinct (config, ticker) pairs in the log, so re-running an identical config is not a new trial. `sr0_annual` is the Sharpe a best-of-`n_trials` search would reach by luck, estimated from the spread of the logged Sharpes. `psr` is the probability that the true Sharpe is above zero, and `dsr` the probability that it is above `sr0_annual`, both adjusted for skew, fat tails and sample length. A DSR below 0.95 means the result is not distinguishable from selection luck.
-10. **Fresh models per fold.** Pipelines (median imputer, scaler, model) are built new for every fit, and imputation statistics come from training rows only.
+7. **Realistic fills and costs.** Signals are known at the close and fill at the next open. Costs are `commission_bps` plus `slippage_bps` per side, 5 + 5 by default, charged only on real trades. A signal on the last bar is never filled. A position still open at the end of the out-of-sample period is sold at the last close, net of costs.
+8. **One continuous ledger.** Walk-forward folds only decide which model makes each dated prediction. All out-of-sample predictions are replayed through one account (`trader.backtest.ledger`): positions and cash carry across fold boundaries, idle cash earns the T-bill rate, and there is one daily equity curve. Compounding separately simulated folds, each starting in cash and sold at its last close, dropped the returns between folds: AAPL buy-and-hold over 2022-08-03 to 2025-11-03 was +71.0% stitched against +64.5% for real. Per-fold numbers (`folds_beating_bh`, `mean_fold_excess_vs_bh` and the per-fold table) are diagnostics only.
+9. **Benchmarks through the same ledger.** Target buy-and-hold, SPY buy-and-hold and all-cash run through the same ledger, costs and cash rate. The skill test is `n_random` (default 1,000, seed 20261207) random portfolios matched on exposure and turnover: the same number of round trips with the same holding lengths, placed at random times under the same rules. The statistic is net Sharpe vs cash, and `random_p_value` = (1 + draws at or above the candidate) / (n + 1). Beating them is what shows timing skill rather than just being invested.
+10. **Every trial counts.** Each `trader evaluate` run appends its config, data snapshot and results to `artifacts/trials.jsonl`. With enough configs, something always looks good by luck, so every summary reports the **deflated Sharpe ratio** (Bailey & López de Prado, 2014). `n_trials` is the number of distinct (config, ticker) pairs in the log, so re-running an identical config is not a new trial. `sr0_annual` is the Sharpe a best-of-`n_trials` search would reach by luck, estimated from the spread of the logged Sharpes. All Sharpe ratios are net of costs and in excess of cash. `psr` is the probability that the true excess Sharpe is above zero, and `dsr` the probability that it is above `sr0_annual`, both adjusted for skew, fat tails and sample length. Trials logged before the continuous ledger stored stitched Sharpe ratios against zero; they still count towards `n_trials`. A DSR below 0.95 means the result is not distinguishable from selection luck.
+11. **Fresh models per fold.** Pipelines (median imputer, scaler, model) are built new for every fit, and imputation statistics come from training rows only.
 
 Known limits that remain: yfinance is unofficial and its adjusted history changes after dividends, which is why model cards store a `bars_hash` and runs log a data snapshot hash. Results are fragile to that: a re-download whose prices differed by at most 0.0002 moved AAPL from +4.23% (4 of 5 folds) to +3.88% (3 of 5). The tickers are a hindsight universe, picked in 2026. The default feature set is pre-registered (technical plus SPY and VIX, no peer stocks). The original 20 features, in `configs/legacy_test_selected.yaml`, were chosen with test-set importance; treat those results as optimistic. Context series close at different times, but because fills happen at the next open, everything used was public before the fill.
 
 ## Baseline results
 
-These come from `trader evaluate` on Yahoo data downloaded Dec 6, 2026 (snapshot hashes are in the trial log), using the HistGradientBoosting model, a 20-bar horizon, an embargo of 21 bars, 10 bps per side, and 5 folds. The out-of-sample development period runs from Aug 2022 to Nov 2025. The holdout, Dec 2025 to Dec 2026, is still unscored. PSR and DSR test the strategy's own Sharpe; they say nothing about beating buy-and-hold.
+**Exploratory, not evidence.** Six hindsight-picked large caps, about 3.3 years of out-of-sample data each, and 33 distinct trials in the log. Read these as a check that the harness works, not as a finding.
 
-### Default: pre-registered features
+From `trader evaluate -c configs/multi_ticker.yaml` on Yahoo data downloaded Dec 6, 2026 (trial 14, data snapshot `a5703e741f32aa68`, which includes the cash series). HistGradientBoosting, pre-registered features, 20-bar horizon, embargo 21 bars, 10 bps per side, 5 folds. One continuous ledger over the development out-of-sample period, 2022-08-03 to 2025-11-03 (817 sessions). Cash earned FRED DTB3, 4.86% a year on average (+16.6% over the period). Sharpe is net of costs and in excess of cash. SPY buy-and-hold returned +72.2% (Sharpe 0.80). Random portfolios: 1,000 draws matched on exposure and turnover. The holdout, Dec 2025 to Dec 2026, is still unscored.
 
-The default config (`trader evaluate` or `configs/multi_ticker.yaml`) uses the a-priori technical and market-context set. Run with 18 distinct trials in the log (hurdle `sr0_annual` = 0.67).
-
-| Ticker | Mean excess vs B&H per fold | Folds beating B&H | OOS CAGR (strategy / B&H) | OOS Sharpe (strategy / B&H) | Max DD (strategy / B&H) | PSR | DSR |
+| Ticker | Total return (strategy / B&H) | Excess vs SPY | Sharpe vs cash (strategy / B&H) | Max DD (strategy / B&H) | Exposure | Random p | DSR |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| AAPL | +3.88% | 3 of 5 | 24.8% / 18.0% | 1.00 / 0.74 | −27.9% / −31.3% | 0.97 | 0.73 |
-| MSFT | −2.82% | 1 of 5 | 17.7% / 22.1% | 0.91 / 0.92 | −33.2% / −26.8% | 0.95 | 0.67 |
-| NVDA | −18.91% | 1 of 5 | 73.6% / 108.0% | 1.41 / 1.67 | −46.6% / −41.6% | 0.99 | 0.91 |
-| JPM | −8.12% | 1 of 5 | 22.5% / 37.9% | 1.04 / 1.47 | −26.4% / −25.2% | 0.97 | 0.75 |
-| XOM | +1.82% | 3 of 5 | 12.4% / 9.6% | 0.65 / 0.50 | −22.5% / −21.1% | 0.88 | 0.49 |
-| JNJ | −3.25% | 2 of 5 | 0.8% / 5.5% | 0.13 / 0.40 | −22.2% / −17.0% | 0.59 | 0.16 |
+| AAPL | +106.1% / +64.5% | +33.9% | 0.87 / 0.52 | −27.6% / −33.4% | 90% | 0.003 | 0.53 |
+| MSFT | +101.0% / +88.1% | +28.8% | 0.92 / 0.71 | −24.2% / −26.8% | 73% | 0.065 | 0.56 |
+| NVDA | +508.1% / +997.1% | +435.9% | 1.33 / 1.59 | −43.8% / −41.6% | 85% | 0.675 | 0.82 |
+| JPM | +144.3% / +197.2% | +72.1% | 1.15 / 1.34 | −23.5% / −24.4% | 83% | 0.325 | 0.72 |
+| XOM | +81.3% / +40.6% | +9.1% | 0.74 / 0.36 | −18.0% / −18.9% | 80% | 0.036 | 0.43 |
+| JNJ | +8.6% / +17.3% | −63.6% | −0.08 / 0.10 | −20.8% / −17.4% | 73% | 0.556 | 0.05 |
 
-AAPL and XOM beat buy-and-hold on average in this sample; the other four trailed. No DSR reaches 0.95.
+No DSR reaches 0.95 (hurdle `sr0_annual` = 0.84 with 33 trials). AAPL and XOM beat their matched random portfolios at p < 0.05, but those are two of six tickers after many configs, so this is not a pass. Before the continuous ledger, the same run reported AAPL +3.88% mean excess per fold and a Sharpe of 1.00 against zero; per-fold numbers are now diagnostics only.
 
-### Optimistic: original 20 test-set-selected features
-
-`configs/legacy_test_selected.yaml` is not the default. Those 20 columns appear to have been chosen with test-set importance, so the numbers below are upward-biased. Re-run in order hgb, logreg, knn with 19, 20 and 21 trials in the log; logreg and knn came out unchanged from Phase 1.
-
-| Config | Mean excess vs B&H per fold | Folds beating B&H | OOS CAGR (strategy / B&H) | OOS Sharpe (strategy / B&H) | Max DD (strategy / B&H) | DSR |
-| --- | --- | --- | --- | --- | --- | --- |
-| AAPL, legacy 20, hgb | −3.09% | 1 of 5 | 12.9% / 18.0% | 0.61 / 0.74 | −35.9% / −31.3% | 0.46 |
-| AAPL, legacy 20, logreg | −4.55% | 1 of 5 | 10.8% / 18.0% | 0.53 / 0.74 | −36.2% / −31.3% | 0.41 |
-| AAPL, legacy 20, knn | −9.43% | 0 of 5 | 3.0% / 18.0% | 0.24 / 0.74 | −35.5% / −31.3% | 0.21 |
-
-With about 8 trades per fold, none of these differences is statistically meaningful. Your numbers may differ as Yahoo revises adjusted prices.
+The optimistic `configs/legacy_test_selected.yaml` (20 columns chosen with test-set importance) has not been re-run through the ledger; its Phase 1 numbers are retired.
 
 ## Goals
 
@@ -161,6 +154,7 @@ With about 8 trades per fold, none of these differences is statistically meaning
 ## Roadmap
 
 - [x] **Phase 1: honest harness.** Package layout, locked dependencies, causal feature library, open-to-open labels, purged and embargoed walk-forward, locked holdout, next-open backtester with costs, benchmarks and random baselines, trial log, tests, CI.
+- [x] **Phase 1c: continuous ledger.** One out-of-sample ledger across folds, T-bill cash (FRED DTB3), Sharpe/DSR vs cash, SPY and cash through the same ledger, random portfolios matched on exposure and turnover.
 - [x] **Phase 1b: harness extras.** Parquet cache with provenance metadata, NYSE calendar alignment (`exchange_calendars`), MLflow tracking, deflated Sharpe in reports, mypy and pre-commit, a Dockerfile.
 - [ ] **Phase 2: broaden and decide.** A point-in-time multi-stock universe, ranked or volatility-scaled targets, and confidence-based sizing. Make a go/no-go call against the gates. Stopping here is a valid outcome.
 - [ ] **Phase 3: paper execution.** A daily job running signal, then risk engine, then `alpaca-py` orders, with idempotent `client_order_id`, reconciliation, a kill switch, alerts and a ledger. Paper keys only.

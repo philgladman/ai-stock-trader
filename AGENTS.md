@@ -18,6 +18,7 @@ Conventions for anyone (human or agent) changing this repo.
 - Required checks on `main` (do **not** rename these jobs):
   - `lint + test (py3.12)`
   - `lint + test (py3.13)`
+  - `build`
 - Run tests locally only as much as needed to get green, then rely on Actions.
 
 ```bash
@@ -29,7 +30,7 @@ pre-commit install            # optional: hygiene, gitleaks (staged changes), ru
 
 - Each `lint + test` job runs: install locked deps, Lint (ruff), Type check (mypy on `src/trader`, config in `pyproject.toml`), Test (pytest). The py3.13 job also runs the pre-commit hygiene hooks (`SKIP=ruff-check,ruff-format,mypy pre-commit run --all-files`) and a gitleaks scan of the full git history (`pre-commit run gitleaks-history --hook-stage manual --all-files`), so whitespace, EOF, YAML/TOML, private-key or secret findings fail CI; run both before pushing.
 - Secret scanning uses gitleaks with its default rules plus Alpaca key rules in `.gitleaks.toml`. A finding in a pushed commit cannot be fixed by deleting the file: rotate the credential and tell the repo owner. Never rewrite history or force-push to hide it, and never add a real key to an allowlist.
-- A separate `build` job (check name `build`, runs in parallel) builds the Docker image, runs `trader --help` in it and checks it runs as uid 10001. Whether `build` is a required check on `main` is the repo owner's call.
+- A separate `build` job (check name `build`, runs in parallel) builds the Docker image, runs `trader --help` in it and checks it runs as uid 10001. `build` is a required check on `main`, alongside the two `lint + test` jobs; don't rename it either.
 - Prefer adding new checks as steps inside an existing job; a new job is a new check name the repo owner must decide whether to require.
 - New code in `src/trader` needs type annotations (`disallow_untyped_defs`). Prefer fixing types over `# type: ignore`; unused ignores fail.
 - Tests use synthetic fixtures and must not need the network. MLflow is redirected to a temp store by an autouse fixture; tests must not write to the repo's `mlruns/`.
@@ -62,8 +63,11 @@ python -m pip install --no-deps -e .          # runtime only: -r requirements.tx
 - Labels match execution: `open[t+1+h] / open[t+1] - 1` (signal at close `t`, fill at next open, time-exit after `h` bars). Label span is `horizon + 1`.
 - Walk-forward is purged and embargoed: `cv.embargo` must be `>= horizon + 1` (config rejects anything smaller).
 - Locked holdout is the most recent `holdout_bars` (default 252, ~12 months). It is excluded from every fold. `trader holdout` scores it once; a second scoring is refused unless you pass `--force`.
-- Backtest fills at the next open, with `commission_bps` + `slippage_bps` per side (5 + 5 default). Report vs target buy-and-hold (same timing and costs), SPY, and exposure-matched random entry.
-- Every `trader evaluate` run appends to `artifacts/trials.jsonl` (with its MLflow run id and data snapshot hash). Summaries report `n_trials` (distinct config x ticker pairs in the log), `psr`, `dsr` and `sr0_annual`. Report `n_trials` and DSR with any result, and do not delete or rewrite the trial log to make results look better. Do not score the holdout to compare configs; the guard lives in `artifacts/holdout_log.jsonl`.
+- Headline results come from one continuous out-of-sample ledger (`trader.backtest.ledger`): every dated OOS prediction replayed in one account, positions and cash carried across folds, next-open fills, `commission_bps` + `slippage_bps` per side (5 + 5 default) on real trades only. Never compound separately simulated folds; per-fold numbers are diagnostics only.
+- Idle cash earns FRED DTB3 (lagged one session, bond-equivalent yield, calendar-day accrual) cached at `data/raw/fred/DTB3.parquet`, with Yahoo `^IRX` as cross-check and fallback. Sharpe, PSR and DSR are net of costs and in excess of cash. `backtest.cash: zero` is for tests only; evaluate and holdout refuse `dtb3` without a cash series.
+- Report vs target buy-and-hold, SPY and cash (all through the same ledger) and vs `n_random` (1,000, fixed seed) random portfolios matched on exposure and turnover, with `random_p_value`.
+- Tests never hit the network: use fixtures for prices and the cash rate. `tests/test_ledger.py` has an optional real-AAPL regression that runs only where the Yahoo cache exists (`TRADER_REAL_DATA_DIR`, default `data/raw`).
+- Every `trader evaluate` run appends to `artifacts/trials.jsonl` (with its MLflow run id and data snapshot hash). Summaries report `n_trials` (distinct config x ticker pairs in the log), `psr`, `dsr` and `sr0_annual`. Report `n_trials`, DSR and the random-portfolio p-value with any result, label single-ticker results exploratory, and do not delete or rewrite the trial log to make results look better. Do not score the holdout to compare configs; the guard lives in `artifacts/holdout_log.jsonl`.
 
 ## Alpaca credentials
 
