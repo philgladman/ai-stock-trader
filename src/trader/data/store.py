@@ -43,17 +43,31 @@ def bars_hash(bars: pd.DataFrame) -> str:
     return h.hexdigest()[:16]
 
 
-def download(tickers: Iterable[str], cfg: DataConfig) -> dict[str, pd.DataFrame]:
+def download(
+    tickers: Iterable[str], cfg: DataConfig, trading_mode: str = "paper"
+) -> dict[str, pd.DataFrame]:
     tickers = list(dict.fromkeys(tickers))
     if cfg.source == "yahoo":
         from trader.data.yahoo import download_bars
-    else:
-        from trader.data.alpaca import download_bars
-    return download_bars(tickers, period=cfg.period, start=cfg.start, end=cfg.end)
+
+        return download_bars(tickers, period=cfg.period, start=cfg.start, end=cfg.end)
+    from trader.data.alpaca import download_bars
+
+    return download_bars(
+        tickers,
+        period=cfg.period,
+        start=cfg.start,
+        end=cfg.end,
+        trading_mode=trading_mode,
+    )
 
 
 def load_bars(
-    tickers: Iterable[str], cfg: DataConfig, refresh: bool = False, offline: bool = False
+    tickers: Iterable[str],
+    cfg: DataConfig,
+    refresh: bool = False,
+    offline: bool = False,
+    trading_mode: str = "paper",
 ) -> dict[str, pd.DataFrame]:
     """Return bars for ``tickers``, downloading anything not cached (or everything if ``refresh``)."""
     tickers = list(dict.fromkeys(tickers))
@@ -69,7 +83,7 @@ def load_bars(
         if offline:
             raise FileNotFoundError(f"not cached and --offline set: {todo}")
         log.info("downloading %d tickers from %s: %s", len(todo), cfg.source, todo)
-        fresh = download(todo, cfg)
+        fresh = download(todo, cfg, trading_mode)
         Path(cfg.cache_dir).mkdir(parents=True, exist_ok=True)
         for t in todo:
             if t not in fresh or fresh[t].empty:

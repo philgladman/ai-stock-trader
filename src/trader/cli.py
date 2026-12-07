@@ -29,7 +29,11 @@ def _load(cfg: Config, args) -> tuple[dict, dict]:
     if cfg.benchmark:
         tickers.append(cfg.benchmark)
     bars = load_bars(
-        tickers, cfg.data, refresh=getattr(args, "refresh", False), offline=args.offline
+        tickers,
+        cfg.data,
+        refresh=getattr(args, "refresh", False),
+        offline=args.offline,
+        trading_mode=cfg.trading.mode,
     )
     return bars, context
 

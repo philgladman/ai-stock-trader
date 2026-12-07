@@ -10,12 +10,13 @@ it its own alias in ``features.context`` (``vixy: VIXY``) so its features get ne
 names (``vixy_zscore``) and a model trained on ``vix_zscore`` cannot silently be
 fed a different series. Retrain and re-evaluate after any source change.
 
-Credentials: ``ALPACA_API_KEY`` and ``ALPACA_SECRET_KEY`` environment variables.
+Credentials come from ``trader.alpaca_auth`` and depend on ``trading.mode``:
+paper keys by default, live keys only when ``trading.mode: live`` and
+``ALPACA_ALLOW_LIVE=1`` are both set. See ``.env.example``.
 """
 
 from __future__ import annotations
 
-import os
 from datetime import date, datetime, timedelta
 
 import pandas as pd
@@ -24,7 +25,11 @@ _PERIOD_DAYS = {"1y": 365, "2y": 730, "5y": 1826, "10y": 3652, "max": 3652 * 3}
 
 
 def download_bars(
-    tickers: list[str], period: str = "10y", start: date | None = None, end: date | None = None
+    tickers: list[str],
+    period: str = "10y",
+    start: date | None = None,
+    end: date | None = None,
+    trading_mode: str = "paper",
 ) -> dict[str, pd.DataFrame]:
     try:
         from alpaca.data.enums import Adjustment, DataFeed
@@ -40,9 +45,10 @@ def download_bars(
             f"Alpaca has no index/futures data for {bad}; use a proxy with its own alias"
         )
 
-    client = StockHistoricalDataClient(
-        os.environ["ALPACA_API_KEY"], os.environ["ALPACA_SECRET_KEY"]
-    )
+    from trader.alpaca_auth import resolve_credentials
+
+    creds = resolve_credentials(trading_mode)
+    client = StockHistoricalDataClient(creds.key_id, creds.secret_key)
     end_dt = datetime.combine(end, datetime.min.time()) if end else datetime.now()
     start_dt = (
         datetime.combine(start, datetime.min.time())
