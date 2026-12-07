@@ -52,6 +52,16 @@ def universe() -> dict[str, pd.DataFrame]:
     return {"AAA": make_bars(seed=0), "SPY": spy, "^VIX": vix, "CL=F": fut}
 
 
+@pytest.fixture
+def cash(universe):
+    """Constant 4% DTB3-style fixture on the universe's sessions (no FRED call)."""
+    from trader.data.rates import CashRate, cash_returns
+
+    idx = universe["AAA"].index
+    rate = pd.Series(4.0, index=idx, name="DTB3")
+    return CashRate(cash_returns(rate, idx), "fixture:DTB3")
+
+
 @pytest.fixture(autouse=True)
 def _isolated_mlflow(tmp_path, monkeypatch):
     """Never write MLflow runs into the repo during tests."""
