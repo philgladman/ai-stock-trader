@@ -1,0 +1,45 @@
+# syntax=docker/dockerfile:1
+# Research image for the trader CLI. No secrets are baked in: pass Alpaca keys at
+# run time with --env-file (paper by default; see .env.example).
+#
+#   docker build -t ai-stock-trader .
+#   docker run --rm -v "$PWD/data:/app/data" -v "$PWD/artifacts:/app/artifacts" \
+#     -v "$PWD/mlruns:/app/mlruns" ai-stock-trader evaluate
+
+ARG PYTHON_IMAGE=python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+
+# --- build the project wheel (the build backend never reaches the runtime image)
+FROM ${PYTHON_IMAGE} AS build
+WORKDIR /src
+COPY pyproject.toml README.md ./
+COPY src ./src
+RUN python -m pip wheel --no-cache-dir --no-deps --wheel-dir /wheels .
+
+# --- runtime
+FROM ${PYTHON_IMAGE}
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    MLFLOW_DISABLE_AGENT_HINT=1
+
+# Locked, hash-checked dependencies first so this layer caches across code changes.
+COPY requirements.txt /tmp/requirements.txt
+RUN python -m pip install --require-hashes -r /tmp/requirements.txt \
+    && rm /tmp/requirements.txt
+
+COPY --from=build /wheels /tmp/wheels
+RUN python -m pip install --no-deps /tmp/wheels/*.whl && rm -rf /tmp/wheels
+
+RUN groupadd --system --gid 10001 trader \
+    && useradd --system --uid 10001 --gid trader --home-dir /app --shell /usr/sbin/nologin trader
+
+WORKDIR /app
+COPY --chown=trader:trader configs ./configs
+# Writable mount points for the bar cache, trial/holdout logs and the MLflow store.
+RUN mkdir -p data artifacts mlruns && chown trader:trader data artifacts mlruns
+
+USER trader
+ENTRYPOINT ["trader"]
+CMD ["--help"]
