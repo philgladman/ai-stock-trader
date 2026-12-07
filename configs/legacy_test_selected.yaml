@@ -9,7 +9,7 @@ benchmark: SPY
 trading: {mode: paper}
 labels: {horizon: 20, buy_threshold: 0.01, sell_threshold: -0.005}
 cv: {n_splits: 5, min_train_fraction: 0.6, holdout_bars: 252}
-backtest: {commission_bps: 5, slippage_bps: 5, n_random: 100}
+backtest: {commission_bps: 5, slippage_bps: 5, n_random: 1000}
 model: {name: hgb}
 features:
   context:

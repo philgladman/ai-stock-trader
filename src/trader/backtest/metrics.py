@@ -17,13 +17,18 @@ def cagr(equity: pd.Series) -> float:
     return float((equity.iloc[-1] / equity.iloc[0]) ** (1 / years) - 1)
 
 
-def sharpe(equity: pd.Series, risk_free_rate: float = 0.0) -> float:
-    rets = equity.pct_change().dropna()
-    excess = rets - risk_free_rate / TRADING_DAYS
-    sd = excess.std(ddof=1)
+def sharpe_of_returns(returns: pd.Series) -> float:
+    """Annualised Sharpe of daily (excess) returns."""
+    r = returns.dropna()
+    sd = r.std(ddof=1)
     if not np.isfinite(sd) or sd == 0:
         return 0.0
-    return float(excess.mean() / sd * np.sqrt(TRADING_DAYS))
+    return float(r.mean() / sd * np.sqrt(TRADING_DAYS))
+
+
+def sharpe(equity: pd.Series, risk_free_rate: float = 0.0) -> float:
+    """Annualised Sharpe of an equity curve vs a constant annual rate (diagnostics)."""
+    return sharpe_of_returns(equity.pct_change().dropna() - risk_free_rate / TRADING_DAYS)
 
 
 def max_drawdown(equity: pd.Series) -> float:

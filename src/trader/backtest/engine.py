@@ -121,7 +121,3 @@ def buy_and_hold(
     return run_backtest(
         sig, bars, horizon=len(bars) + 1, costs=costs, exit_rule="time", initial_cash=initial_cash
     )
-
-
-def random_entry_signals(n: int, rate: float, rng: np.random.Generator) -> np.ndarray:
-    return (rng.random(n) < rate).astype(float)

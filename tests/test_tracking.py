@@ -35,8 +35,8 @@ def _runs(cfg):
     return mlflow.search_runs([exp.experiment_id], output_format="list")
 
 
-def test_evaluate_logs_config_folds_summary_and_trial(universe, cfg):
-    results, trial_no, run = evaluate_config(cfg, universe, CONTEXT, data_snapshot="snap123")
+def test_evaluate_logs_config_folds_summary_and_trial(universe, cfg, cash):
+    results, trial_no, run = evaluate_config(cfg, universe, CONTEXT, "snap123", cash)
     assert trial_no == 1 and run.active
     (r,) = _runs(cfg)
     assert r.info.run_id == run.run_id
@@ -45,7 +45,7 @@ def test_evaluate_logs_config_folds_summary_and_trial(universe, cfg):
     assert r.data.tags["experiment_hash"] == cfg.experiment_hash()
     assert "git_sha" in r.data.tags
     assert r.data.params["labels.horizon"] == "10"
-    assert "AAA/mean_excess_vs_bh" in r.data.metrics
+    assert "AAA/excess_vs_bh" in r.data.metrics and "AAA/random_p_value" in r.data.metrics
     assert "AAA/dsr" in r.data.metrics
     import mlflow
 
@@ -56,36 +56,36 @@ def test_evaluate_logs_config_folds_summary_and_trial(universe, cfg):
     assert "oos_returns" not in results[0]
 
 
-def test_trial_count_counts_distinct_configs(universe, cfg):
-    res1, _, _ = evaluate_config(cfg, universe, CONTEXT)
-    res2, _, _ = evaluate_config(cfg, universe, CONTEXT)  # same config: not a new trial
+def test_trial_count_counts_distinct_configs(universe, cfg, cash):
+    res1, _, _ = evaluate_config(cfg, universe, CONTEXT, cash=cash)
+    res2, _, _ = evaluate_config(cfg, universe, CONTEXT, cash=cash)  # same config: not a new trial
     assert res1[0]["summary"]["n_trials"] == res2[0]["summary"]["n_trials"] == 1
     cfg.model.name = "logreg"
-    res3, trial_no, _ = evaluate_config(cfg, universe, CONTEXT)
+    res3, trial_no, _ = evaluate_config(cfg, universe, CONTEXT, cash=cash)
     assert trial_no == 3
     assert res3[0]["summary"]["n_trials"] == 2
     assert len(trial_sharpes(trials_path(cfg))) == 2
     assert 0 <= res3[0]["summary"]["dsr"] <= 1
 
 
-def test_holdout_is_guarded_and_tracked(universe, cfg):
+def test_holdout_is_guarded_and_tracked(universe, cfg, cash):
     ds = make_dataset("AAA", universe, cfg, CONTEXT)
-    rec = score_holdout(ds, cfg, data_snapshot="snap")
+    rec = score_holdout(ds, cfg, data_snapshot="snap", cash=cash)
     with pytest.raises(RuntimeError, match="already scored"):
-        score_holdout(ds, cfg)
+        score_holdout(ds, cfg, cash=cash)
     runs = [r for r in _runs(cfg) if r.data.tags["kind"] == "holdout"]
     assert len(runs) == 1  # the refused attempt left no run
     assert runs[0].info.run_id == rec["mlflow_run_id"]
     assert runs[0].data.tags["holdout_start"] == rec["holdout_start"]
-    forced = score_holdout(ds, cfg, force=True)
+    forced = score_holdout(ds, cfg, force=True, cash=cash)
     assert forced["prior_scores"] == 1
     tags = {r.info.run_id: r.data.tags for r in _runs(cfg)}
     assert tags[forced["mlflow_run_id"]]["forced"] == "True"
 
 
-def test_tracking_disabled_writes_nothing(universe, cfg, tmp_path):
+def test_tracking_disabled_writes_nothing(universe, cfg, cash, tmp_path):
     cfg.tracking.enabled = False
-    _, _, run = evaluate_config(cfg, universe, CONTEXT)
+    _, _, run = evaluate_config(cfg, universe, CONTEXT, cash=cash)
     assert not run.active and run.run_id is None
     assert not (tmp_path / "mlruns.db").exists()
     assert trials_path(cfg).exists()  # trial log is kept regardless

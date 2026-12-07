@@ -30,8 +30,9 @@ backtest:
   commission_bps: 5    # per side
   slippage_bps: 5      # per side
   exit_rule: time      # time | signal | time_or_signal
-  risk_free_rate: 0.0
-  n_random: 100        # exposure-matched random-entry baselines per fold
+  cash: dtb3           # idle cash earns FRED DTB3 (lagged 1 session); Sharpe/DSR are vs cash
+  n_random: 1000       # random portfolios matched on exposure + turnover, one ledger
+  seed: 20261207
 
 model:
   name: hgb            # hgb | logreg | rf | knn
