@@ -50,3 +50,10 @@ def universe() -> dict[str, pd.DataFrame]:
     fut = make_bars(seed=3, calendar="bdays")  # trades on some NYSE holidays
     fut = fut.iloc[[i for i in range(len(fut)) if i % 7 != 3]]
     return {"AAA": make_bars(seed=0), "SPY": spy, "^VIX": vix, "CL=F": fut}
+
+
+@pytest.fixture(autouse=True)
+def _isolated_mlflow(tmp_path, monkeypatch):
+    """Never write MLflow runs into the repo during tests."""
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path / 'mlflow.db'}")
+    monkeypatch.setenv("MLFLOW_DISABLE_AGENT_HINT", "1")

@@ -30,6 +30,7 @@ def cfg(tmp_path):
         backtest={"n_random": 5},
         features={"context": CONTEXT, "columns": COLUMNS},
         artifacts_dir=tmp_path,
+        tracking={"enabled": False},  # covered in test_tracking.py
     )
 
 

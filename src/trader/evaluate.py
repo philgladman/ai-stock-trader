@@ -16,13 +16,21 @@ import pandas as pd
 
 from trader.backtest.costs import Costs
 from trader.backtest.engine import BacktestResult, buy_and_hold, random_entry_signals, run_backtest
-from trader.backtest.metrics import cagr, max_drawdown, performance, sharpe
+from trader.backtest.metrics import (
+    TRADING_DAYS,
+    cagr,
+    deflated_sharpe,
+    max_drawdown,
+    performance,
+    sharpe,
+)
 from trader.config import Config
 from trader.cv import holdout_bounds, purged_train_indices, walk_forward_plan
 from trader.data.store import bars_hash
-from trader.dataset import Dataset
+from trader.dataset import Dataset, make_dataset
 from trader.labels import BUY
 from trader.models import make_model
+from trader.tracking import RunLogger, tracked_run
 
 log = logging.getLogger(__name__)
 
@@ -156,7 +164,7 @@ def walk_forward(ds: Dataset, cfg: Config, benchmark_bars: pd.DataFrame | None =
         summary["mean_excess_vs_random"] = float(df["excess_vs_random"].mean())
     if "excess_vs_bench" in df:
         summary["mean_excess_vs_bench"] = float(df["excess_vs_bench"].mean())
-    return {"summary": summary, "folds": folds}
+    return {"summary": summary, "folds": folds, "oos_returns": s_eq.pct_change().dropna()}
 
 
 def _git_sha() -> str | None:
@@ -176,21 +184,102 @@ def _append_jsonl(path: Path, record: dict) -> int:
         return sum(1 for _ in fh)
 
 
-def log_trial(cfg: Config, results: list[dict]) -> int:
+def trials_path(cfg: Config) -> Path:
+    return Path(cfg.artifacts_dir) / "trials.jsonl"
+
+
+def log_trial(
+    cfg: Config,
+    results: list[dict],
+    mlflow_run_id: str | None = None,
+    data_snapshot: str | None = None,
+) -> int:
     """Record every evaluated configuration. The trial count is what a deflated
     Sharpe ratio needs: the more configs you try, the higher the bar."""
     record = {
         "time": datetime.now(UTC).isoformat(),
         "experiment": cfg.experiment_hash(),
         "git_sha": _git_sha(),
+        "data_snapshot": data_snapshot,
+        "mlflow_run_id": mlflow_run_id,
         "config": cfg.model_dump(mode="json"),
         "summaries": [r["summary"] for r in results],
     }
-    return _append_jsonl(Path(cfg.artifacts_dir) / "trials.jsonl", record)
+    return _append_jsonl(trials_path(cfg), record)
+
+
+def trial_sharpes(path: Path) -> dict[tuple[str, str], float]:
+    """Latest annualised OOS Sharpe per distinct (experiment, ticker) in the trial log.
+
+    Each distinct pair is one strategy tried; re-running an identical config
+    on the same ticker is not a new trial.
+    """
+    out: dict[tuple[str, str], float] = {}
+    if not path.exists():
+        return out
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        for s in rec.get("summaries", []):
+            sr = s.get("oos_strat_sharpe")
+            if sr is not None and np.isfinite(sr):
+                out[(rec["experiment"], s["ticker"])] = float(sr)
+    return out
+
+
+def apply_deflated_sharpe(cfg: Config, results: list[dict]) -> int:
+    """Add DSR to each summary, counting prior trials plus this run's. Returns N."""
+    trials = trial_sharpes(trials_path(cfg))
+    for r in results:
+        trials[(cfg.experiment_hash(), r["summary"]["ticker"])] = r["summary"]["oos_strat_sharpe"]
+    n_trials = len(trials)
+    per_period = np.array(list(trials.values())) / np.sqrt(TRADING_DAYS)
+    var_sr = float(per_period.var(ddof=1)) if len(per_period) > 1 else 0.0
+    for r in results:
+        d = deflated_sharpe(r["oos_returns"], n_trials, var_sr)
+        r["summary"].update(
+            {
+                "n_trials": n_trials,
+                "psr": d.get("psr", float("nan")),
+                "dsr": d["dsr"],
+                "sr0_annual": d.get("sr0_annual", float("nan")),
+            }
+        )
+    return n_trials
+
+
+def evaluate_config(
+    cfg: Config,
+    bars: dict[str, pd.DataFrame],
+    context: dict[str, str],
+    data_snapshot: str | None = None,
+) -> tuple[list[dict], int, RunLogger]:
+    """Walk-forward every ticker, add DSR, log to MLflow and the trial log."""
+    bench = bars.get(cfg.benchmark) if cfg.benchmark else None
+    with tracked_run(cfg, "evaluate", git_sha=_git_sha(), data_snapshot=data_snapshot) as run:
+        results = []
+        for t in cfg.tickers:
+            ds = make_dataset(t, bars, cfg, context)
+            results.append(walk_forward(ds, cfg, bench if t != cfg.benchmark else None))
+        n_trials = apply_deflated_sharpe(cfg, results)
+        for r in results:
+            r.pop("oos_returns", None)
+            run.folds(r["summary"]["ticker"], r["folds"])
+            run.summary(r["summary"]["ticker"], r["summary"])
+        run.tags({"n_trials": n_trials})
+        run.json(results, "results.json")
+        trial_no = log_trial(cfg, results, run.run_id, data_snapshot)
+        run.tags({"trial_number": trial_no})
+    return results, trial_no, run
 
 
 def score_holdout(
-    ds: Dataset, cfg: Config, benchmark_bars: pd.DataFrame | None = None, force: bool = False
+    ds: Dataset,
+    cfg: Config,
+    benchmark_bars: pd.DataFrame | None = None,
+    force: bool = False,
+    data_snapshot: str | None = None,
 ) -> dict:
     """Train on the purged development set, score the locked holdout once."""
     n = len(ds.X)
@@ -214,16 +303,31 @@ def score_holdout(
         )
     train = purged_train_indices(dev_end, holdout_start, ds.label_end, cfg.embargo, ds.has_label)
     test = np.arange(holdout_start, n)
-    w = score_window(ds, train, test, cfg, benchmark_bars)
-    record = {
-        **key,
-        "time": datetime.now(UTC).isoformat(),
-        "experiment": cfg.experiment_hash(),
-        "git_sha": _git_sha(),
-        "prior_scores": len(prior),
-        "metrics": w.metrics,
-    }
-    _append_jsonl(log_path, record)
+    with tracked_run(
+        cfg,
+        "holdout",
+        git_sha=_git_sha(),
+        data_snapshot=data_snapshot,
+        holdout_ticker=ds.ticker,
+        holdout_start=key["holdout_start"],
+        prior_scores=len(prior),
+        forced=bool(prior),
+    ) as run:
+        w = score_window(ds, train, test, cfg, benchmark_bars)
+        run.summary(f"{ds.ticker}/holdout", w.metrics)
+        record = {
+            **key,
+            "time": datetime.now(UTC).isoformat(),
+            "experiment": cfg.experiment_hash(),
+            "git_sha": _git_sha(),
+            "data_snapshot": data_snapshot,
+            "mlflow_run_id": run.run_id,
+            "prior_scores": len(prior),
+            "metrics": w.metrics,
+        }
+        run.json(record, "holdout.json")
+        # Write the guard record last-but-inside the run: if scoring crashed, no record.
+        _append_jsonl(log_path, record)
     return record
 
 
@@ -255,5 +359,8 @@ def train_and_save(ds: Dataset, cfg: Config, include_holdout: bool = False) -> P
         "bars_hash": bars_hash(ds.bars),
         "approved": False,
     }
+    with tracked_run(cfg, "train", git_sha=card["git_sha"], bars_hash=card["bars_hash"]) as run:
+        card["mlflow_run_id"] = run.run_id
+        run.json(card, "model_card.json")
     (out / "model_card.json").write_text(json.dumps(card, indent=2, default=str))
     return out

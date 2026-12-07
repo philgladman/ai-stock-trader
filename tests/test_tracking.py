@@ -1,0 +1,91 @@
+"""MLflow tracking, trial counting and the holdout guard (local SQLite, no network)."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from trader.config import Config
+from trader.dataset import make_dataset
+from trader.evaluate import evaluate_config, score_holdout, trial_sharpes, trials_path
+
+COLUMNS = ["ret_5d", "rsi_14", "spy_20d_pct_change", "vix_zscore"]
+CONTEXT = {"spy": "SPY", "vix": "^VIX"}
+
+
+@pytest.fixture
+def cfg(tmp_path):
+    return Config(
+        tickers=["AAA"],
+        labels={"horizon": 10},
+        cv={"n_splits": 3, "holdout_bars": 120},
+        backtest={"n_random": 3},
+        features={"context": CONTEXT, "columns": COLUMNS},
+        artifacts_dir=tmp_path / "artifacts",
+        tracking={"uri": f"sqlite:///{tmp_path / 'mlruns.db'}", "experiment": "test"},
+    )
+
+
+def _runs(cfg):
+    import mlflow
+
+    mlflow.set_tracking_uri(cfg.tracking.uri)
+    exp = mlflow.get_experiment_by_name(cfg.tracking.experiment)
+    return mlflow.search_runs([exp.experiment_id], output_format="list")
+
+
+def test_evaluate_logs_config_folds_summary_and_trial(universe, cfg):
+    results, trial_no, run = evaluate_config(cfg, universe, CONTEXT, data_snapshot="snap123")
+    assert trial_no == 1 and run.active
+    (r,) = _runs(cfg)
+    assert r.info.run_id == run.run_id
+    assert r.data.tags["kind"] == "evaluate"
+    assert r.data.tags["data_snapshot"] == "snap123"
+    assert r.data.tags["experiment_hash"] == cfg.experiment_hash()
+    assert "git_sha" in r.data.tags
+    assert r.data.params["labels.horizon"] == "10"
+    assert "AAA/mean_excess_vs_bh" in r.data.metrics
+    assert "AAA/dsr" in r.data.metrics
+    import mlflow
+
+    hist = mlflow.MlflowClient().get_metric_history(run.run_id, "AAA/fold/excess_vs_bh")
+    assert sorted(m.step for m in hist) == [1, 2, 3]
+    rec = json.loads(trials_path(cfg).read_text().splitlines()[-1])
+    assert rec["mlflow_run_id"] == run.run_id and rec["data_snapshot"] == "snap123"
+    assert "oos_returns" not in results[0]
+
+
+def test_trial_count_counts_distinct_configs(universe, cfg):
+    res1, _, _ = evaluate_config(cfg, universe, CONTEXT)
+    res2, _, _ = evaluate_config(cfg, universe, CONTEXT)  # same config: not a new trial
+    assert res1[0]["summary"]["n_trials"] == res2[0]["summary"]["n_trials"] == 1
+    cfg.model.name = "logreg"
+    res3, trial_no, _ = evaluate_config(cfg, universe, CONTEXT)
+    assert trial_no == 3
+    assert res3[0]["summary"]["n_trials"] == 2
+    assert len(trial_sharpes(trials_path(cfg))) == 2
+    assert 0 <= res3[0]["summary"]["dsr"] <= 1
+
+
+def test_holdout_is_guarded_and_tracked(universe, cfg):
+    ds = make_dataset("AAA", universe, cfg, CONTEXT)
+    rec = score_holdout(ds, cfg, data_snapshot="snap")
+    with pytest.raises(RuntimeError, match="already scored"):
+        score_holdout(ds, cfg)
+    runs = [r for r in _runs(cfg) if r.data.tags["kind"] == "holdout"]
+    assert len(runs) == 1  # the refused attempt left no run
+    assert runs[0].info.run_id == rec["mlflow_run_id"]
+    assert runs[0].data.tags["holdout_start"] == rec["holdout_start"]
+    forced = score_holdout(ds, cfg, force=True)
+    assert forced["prior_scores"] == 1
+    tags = {r.info.run_id: r.data.tags for r in _runs(cfg)}
+    assert tags[forced["mlflow_run_id"]]["forced"] == "True"
+
+
+def test_tracking_disabled_writes_nothing(universe, cfg, tmp_path):
+    cfg.tracking.enabled = False
+    _, _, run = evaluate_config(cfg, universe, CONTEXT)
+    assert not run.active and run.run_id is None
+    assert not (tmp_path / "mlruns.db").exists()
+    assert trials_path(cfg).exists()  # trial log is kept regardless
