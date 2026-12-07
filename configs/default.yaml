@@ -1,0 +1,40 @@
+# Default experiment: AAPL with the pre-registered (a-priori) feature set.
+# Features were chosen without looking at walk-forward or holdout results.
+# Every field is optional; see src/trader/config.py for defaults and validation.
+tickers: [AAPL]
+benchmark: SPY
+
+data:
+  source: yahoo        # yahoo | alpaca (needs the alpaca extra + paper/live env vars)
+  period: 10y
+  cache_dir: data/raw
+  max_ffill_days: 5
+
+trading:
+  mode: paper          # live requires mode: live AND ALPACA_ALLOW_LIVE=1
+
+labels:
+  horizon: 20          # bars held; label = open[t+1] -> open[t+1+20] return
+  buy_threshold: 0.01
+  sell_threshold: -0.005
+
+cv:
+  n_splits: 5
+  min_train_fraction: 0.6
+  # embargo defaults to horizon + 1 and may not be smaller
+  holdout_bars: 252    # ~12 months locked; scored only by `trader holdout`
+
+backtest:
+  initial_cash: 10000
+  position_fraction: 1.0
+  commission_bps: 5    # per side
+  slippage_bps: 5      # per side
+  exit_rule: time      # time | signal | time_or_signal
+  risk_free_rate: 0.0
+  n_random: 100        # exposure-matched random-entry baselines per fold
+
+model:
+  name: hgb            # hgb | logreg | rf | knn
+
+# features.columns defaults to DEFAULT_FEATURES (technical + SPY/VIX context).
+# For the original 20 test-set-selected features, use configs/legacy_test_selected.yaml.

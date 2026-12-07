@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ai-stock-trader"
+version = "0.2.0"
+description = "Research harness for ML trading signals with leak-free, cost-aware evaluation."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "joblib>=1.6,<2",
+    "numpy>=2.5,<3",
+    "pandas>=3.1,<4",
+    "pyarrow>=26,<27",
+    "pydantic>=2.14,<3",
+    "pyyaml>=6.0,<7",
+    "scikit-learn>=1.9,<2",
+    "yfinance>=1.8,<2",
+]
+
+[project.optional-dependencies]
+# Alpaca's official SDK. The old pin, `alpaca==1.0.0`, is an unrelated PyPI package.
+alpaca = ["alpaca-py>=0.45,<0.46"]
+dev = [
+    "pytest>=9.2,<10",
+    "ruff>=0.17,<0.18",
+]
+
+[project.scripts]
+trader = "trader.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/trader"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "NPY", "PD002"]
+ignore = ["E501"]

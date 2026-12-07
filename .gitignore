@@ -1,8 +1,20 @@
-path
-.venv
-*.joblib
-.DS_Store
+# Environments and secrets
+.venv/
 .env
+*.env
+!.env.example
+
+# Python
 __pycache__/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Generated data and model artifacts (rebuild with the `trader` CLI)
+/data/
+/artifacts/
+*.joblib
 /*_features_macro.csv
 /trained_models/
+
+.DS_Store

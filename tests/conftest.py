@@ -1,0 +1,36 @@
+"""Synthetic market data so tests never touch the network."""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+
+
+def make_bars(n: int = 900, seed: int = 0, start: str = "2015-01-02", drift: float = 0.0003):
+    rng = np.random.default_rng(seed)
+    idx = pd.bdate_range(start, periods=n)
+    close = 100 * np.exp(np.cumsum(rng.normal(drift, 0.015, n)))
+    open_ = close * np.exp(rng.normal(0, 0.004, n))
+    high = np.maximum(open_, close) * (1 + rng.uniform(0, 0.01, n))
+    low = np.minimum(open_, close) * (1 - rng.uniform(0, 0.01, n))
+    vol = rng.integers(1_000_000, 5_000_000, n).astype(float)
+    return pd.DataFrame(
+        {"open": open_, "high": high, "low": low, "close": close, "volume": vol}, index=idx
+    )
+
+
+@pytest.fixture
+def bars() -> pd.DataFrame:
+    return make_bars()
+
+
+@pytest.fixture
+def universe() -> dict[str, pd.DataFrame]:
+    """Target, benchmark and context assets. The 'futures' series trades on a
+    different calendar (drops every 7th day) to exercise alignment."""
+    spy = make_bars(seed=1)
+    vix = make_bars(seed=2, drift=0.0)
+    fut = make_bars(seed=3)
+    fut = fut.iloc[[i for i in range(len(fut)) if i % 7 != 3]]
+    return {"AAA": make_bars(seed=0), "SPY": spy, "^VIX": vix, "CL=F": fut}
