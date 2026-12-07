@@ -9,13 +9,18 @@ description = "Research harness for ML trading signals with leak-free, cost-awar
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "alembic>=1.16,<2",
+    "exchange-calendars>=4.13,<5",
     "joblib>=1.6,<2",
+    "mlflow-skinny>=3.18,<4",
     "numpy>=2.5,<3",
     "pandas>=3.1,<4",
     "pyarrow>=26,<27",
     "pydantic>=2.14,<3",
     "pyyaml>=6.0,<7",
     "scikit-learn>=1.9,<2",
+    "scipy>=1.18,<2",
+    "sqlalchemy>=2.0,<3",
     "yfinance>=1.8,<2",
 ]
 
@@ -23,8 +28,12 @@ dependencies = [
 # Alpaca's official SDK. The old pin, `alpaca==1.0.0`, is an unrelated PyPI package.
 alpaca = ["alpaca-py>=0.45,<0.46"]
 dev = [
+    "mypy>=2.4,<3",
+    "pandas-stubs>=3.1,<4",
+    "pre-commit>=4.7,<5",
     "pytest>=9.2,<10",
     "ruff>=0.17,<0.18",
+    "types-PyYAML>=6.0,<7",
 ]
 
 [project.scripts]
