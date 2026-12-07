@@ -2,7 +2,7 @@
 
 Research harness for machine-learning trading signals, built so that a backtest result means something. Phase 1 (this layout) replaces the original four scripts with one package, one feature library, one backtester and a leak-free evaluation protocol. There is no LLM and no order placement yet. Those come later, and only if the harness shows an edge worth trading.
 
-> **Status:** research only. Under the honest protocol below, the original AAPL idea doesn't beat buy-and-hold yet (see [Baseline](#baseline-results)). Don't trade real money on it.
+> **Status:** research only. With the honest protocol and the pre-registered default features, AAPL beat buy-and-hold in this sample, but the same setup trailed on most other tickers and the differences are not statistically meaningful (see [Baseline](#baseline-results)). Don't trade real money on it.
 
 ## Architecture
 
@@ -18,7 +18,7 @@ src/trader/
   backtest/          engine.py (next-open fills), costs.py, metrics.py
   evaluate.py        walk-forward, holdout scoring, training + model card
   cli.py             `trader` command
-configs/             default.yaml (AAPL, legacy 20 features), multi_ticker.yaml
+configs/             default.yaml (AAPL, pre-registered features), multi_ticker.yaml, legacy_test_selected.yaml (optimistic)
 tests/               no-look-ahead, labels/CV, fills, end-to-end (synthetic data, no network)
 ```
 
@@ -41,8 +41,9 @@ python -m pip install --require-hashes -r requirements-dev.txt   # locked, hash-
 python -m pip install --no-deps -e .
 
 trader download                                  # fetch ~10y daily bars into data/raw/
-trader evaluate                                  # AAPL walk-forward, configs/default.yaml
-trader evaluate -c configs/multi_ticker.yaml     # six tickers, a-priori feature set
+trader evaluate                                  # AAPL walk-forward, pre-registered features
+trader evaluate -c configs/multi_ticker.yaml     # same features, six tickers
+trader evaluate -c configs/legacy_test_selected.yaml  # optimistic original 20 features
 trader evaluate --model logreg --tickers AAPL MSFT
 trader features                                  # write feature matrices to data/features/
 trader train                                     # fit on the dev period, save model + model card
@@ -57,7 +58,12 @@ uv pip compile pyproject.toml --extra alpaca --python-version 3.12 --universal -
 uv pip compile pyproject.toml --extra alpaca --extra dev --python-version 3.12 --universal --generate-hashes -o requirements-dev.txt
 ```
 
-Alpaca's SDK is `alpaca-py`. The old pin, `alpaca==1.0.0`, was an unrelated PyPI package. It's only needed for `data.source: alpaca`, which reads `ALPACA_API_KEY` and `ALPACA_SECRET_KEY` from the environment.
+Alpaca's SDK is `alpaca-py`. The old pin, `alpaca==1.0.0`, was an unrelated PyPI package. Copy [.env.example](.env.example) to `.env` and set the paper or live keys. `data.source: alpaca` and any later order path use:
+
+- `ALPACA_PAPER_API_KEY_ID` and `ALPACA_PAPER_API_SECRET_KEY` when `trading.mode` is `paper` (the default)
+- `ALPACA_LIVE_API_KEY_ID` and `ALPACA_LIVE_API_SECRET_KEY` only when *both* `trading.mode: live` and `ALPACA_ALLOW_LIVE=1` are set
+
+Live mode fails loudly if either gate is missing. Paper mode never reads the live keys, even if `ALPACA_ALLOW_LIVE` is set. The generic names `ALPACA_API_KEY` and `ALPACA_SECRET_KEY` are no longer read.
 
 Generated data (`data/`) and results (`artifacts/`) are git-ignored.
 
@@ -76,19 +82,38 @@ These rules are enforced in code and covered by tests. Changing them invalidates
 9. **Every trial counts.** Each `trader evaluate` run appends its config and results to `artifacts/trials.jsonl`. With enough configs, something always looks good by luck, so report the trial count with any result, for example as input to a deflated Sharpe ratio.
 10. **Fresh models per fold.** Pipelines (median imputer, scaler, model) are built new for every fit, and imputation statistics come from training rows only.
 
-Known limits that remain: yfinance is unofficial and its adjusted history changes after dividends, which is why model cards store a `bars_hash`. The tickers are a hindsight universe, picked in 2026. The default 20 features were originally chosen using test-set importance, so treat results on them as optimistic. Context series close at different times, but because fills happen at the next open, everything used was public before the fill.
+Known limits that remain: yfinance is unofficial and its adjusted history changes after dividends, which is why model cards store a `bars_hash`. The tickers are a hindsight universe, picked in 2026. The default feature set is pre-registered (technical plus SPY and VIX, no peer stocks). The original 20 features, in `configs/legacy_test_selected.yaml`, were chosen with test-set importance; treat those results as optimistic. Context series close at different times, but because fills happen at the next open, everything used was public before the fill.
 
 ## Baseline results
 
 These come from `trader evaluate` on Yahoo data downloaded Dec 6, 2026, using the HistGradientBoosting model, a 20-bar horizon, an embargo of 21 bars, 10 bps per side, and 5 folds. The out-of-sample development period runs from Aug 2022 to Nov 2025. The holdout, Dec 2025 to Dec 2026, is still unscored.
 
+### Default: pre-registered features
+
+The default config (`trader evaluate` or `configs/multi_ticker.yaml`) uses the a-priori technical and market-context set.
+
+| Ticker | Mean excess vs B&H per fold | Folds beating B&H | OOS CAGR (strategy / B&H) | OOS Sharpe (strategy / B&H) | Max DD (strategy / B&H) |
+| --- | --- | --- | --- | --- | --- |
+| AAPL | +4.23% | 4 of 5 | 25.4% / 18.0% | 1.01 / 0.74 | −30.9% / −31.3% |
+| MSFT | −4.87% | 1 of 5 | 14.0% / 22.1% | 0.74 / 0.92 | −33.3% / −26.8% |
+| NVDA | −18.80% | 1 of 5 | 73.8% / 108.0% | 1.39 / 1.67 | −43.8% / −41.6% |
+| JPM | −12.39% | 0 of 5 | 16.9% / 37.9% | 0.82 / 1.47 | −26.4% / −25.2% |
+| XOM | +0.14% | 2 of 5 | 9.3% / 9.6% | 0.51 / 0.50 | −29.9% / −21.1% |
+| JNJ | −1.97% | 2 of 5 | 2.7% / 5.5% | 0.25 / 0.40 | −15.4% / −17.0% |
+
+AAPL beat buy-and-hold in this sample; the same setup trailed on four of the other five tickers.
+
+### Optimistic: original 20 test-set-selected features
+
+`configs/legacy_test_selected.yaml` is not the default. Those 20 columns appear to have been chosen with test-set importance, so the numbers below are upward-biased.
+
 | Config | Mean excess vs B&H per fold | Folds beating B&H | OOS CAGR (strategy / B&H) | OOS Sharpe (strategy / B&H) | Max DD (strategy / B&H) |
 | --- | --- | --- | --- | --- | --- |
-| AAPL, legacy 20 features, hgb | −2.14% | 1 of 5 | 14.3% / 18.0% | 0.66 / 0.74 | −35.9% / −31.3% |
+| AAPL, legacy 20, hgb | −2.14% | 1 of 5 | 14.3% / 18.0% | 0.66 / 0.74 | −35.9% / −31.3% |
 | AAPL, legacy 20, logreg | −4.55% | 1 of 5 | 10.8% / 18.0% | 0.53 / 0.74 | −36.2% / −31.3% |
 | AAPL, legacy 20, knn | −9.43% | 0 of 5 | 3.0% / 18.0% | 0.24 / 0.74 | −35.5% / −31.3% |
 
-`configs/multi_ticker.yaml`, which uses an a-priori technical and market feature set with hgb, beat buy-and-hold on average for AAPL (+4.23%, 4 of 5 folds) and roughly matched it for XOM. It trailed for MSFT, NVDA, JPM and JNJ. With 5 trials logged and 8 trades per fold, none of these differences is statistically meaningful. Your numbers may differ slightly as Yahoo revises adjusted prices.
+With several trials logged and about 8 trades per fold, none of these differences is statistically meaningful. Your numbers may differ slightly as Yahoo revises adjusted prices.
 
 ## Goals
 
