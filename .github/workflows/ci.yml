@@ -36,6 +36,14 @@ jobs:
           python -m pip install --require-hashes -r requirements-dev.txt
           python -m pip install --no-deps -e .
 
+      # Hygiene hooks (whitespace, EOF, YAML/TOML, merge markers, large files,
+      # private keys). ruff and mypy are skipped here because the next steps run them.
+      - name: pre-commit hooks
+        if: matrix.python-version == '3.13'
+        env:
+          SKIP: ruff-check,ruff-format,mypy
+        run: pre-commit run --all-files --show-diff-on-failure
+
       - name: Lint
         run: |
           ruff check .

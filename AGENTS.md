@@ -27,7 +27,7 @@ pytest && ruff check . && ruff format --check . && mypy
 pre-commit install            # optional: same hygiene/ruff/mypy checks on each commit
 ```
 
-- Each CI job runs: install locked deps, Lint (ruff), Type check (mypy on `src/trader`, config in `pyproject.toml`), Test (pytest).
+- Each `lint + test` job runs: install locked deps, Lint (ruff), Type check (mypy on `src/trader`, config in `pyproject.toml`), Test (pytest). The py3.13 job also runs the pre-commit hygiene hooks (`SKIP=ruff-check,ruff-format,mypy pre-commit run --all-files`), so whitespace, EOF, YAML/TOML or private-key findings fail CI; run `pre-commit run --all-files` before pushing.
 - A separate `build` job (check name `build`, runs in parallel) builds the Docker image, runs `trader --help` in it and checks it runs as uid 10001. Whether `build` is a required check on `main` is the repo owner's call.
 - Prefer adding new checks as steps inside an existing job; a new job is a new check name the repo owner must decide whether to require.
 - New code in `src/trader` needs type annotations (`disallow_untyped_defs`). Prefer fixing types over `# type: ignore`; unused ignores fail.
