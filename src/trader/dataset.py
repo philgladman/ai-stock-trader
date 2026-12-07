@@ -1,4 +1,4 @@
-"""Assemble (features, labels, bars) for one ticker on its own trading calendar."""
+"""Assemble (features, labels, bars) for one ticker on the exchange session calendar."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from trader.config import Config
+from trader.data.calendar import conform_to_sessions
 from trader.features.build import build_features
 from trader.labels import label_end_positions, make_labels
 
@@ -28,7 +29,8 @@ class Dataset:
 def make_dataset(
     ticker: str, bars: dict[str, pd.DataFrame], cfg: Config, context: dict[str, str]
 ) -> Dataset:
-    target = bars[ticker]
+    # Rows are exchange sessions (NYSE by default) on which the target has a bar.
+    target = conform_to_sessions(bars[ticker], cfg.data.calendar, ticker)
     ctx = {alias: bars[t] for alias, t in context.items()}
     X = build_features(target, ctx, cfg.features.columns, cfg.data.max_ffill_days)
     y = make_labels(target, cfg.labels)

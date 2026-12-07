@@ -93,6 +93,8 @@ class DataConfig(_Strict):
     start: date | None = None
     end: date | None = None
     cache_dir: Path = Path("data/raw")
+    # Exchange calendar (exchange_calendars code) that defines trading sessions.
+    calendar: str = "XNYS"
     # Max consecutive target-calendar days a context series may be forward-filled
     # (e.g. futures holidays). Forward-fill only ever uses past values.
     max_ffill_days: int = Field(default=5, ge=0)
@@ -153,6 +155,17 @@ class TradingConfig(_Strict):
     mode: Literal["paper", "live"] = "paper"
 
 
+class TrackingConfig(_Strict):
+    """MLflow experiment tracking. ``uri`` overrides ``MLFLOW_TRACKING_URI``; if both
+    are unset, runs go to a local SQLite store at ``<dir>/mlflow.db`` with artifacts
+    under ``<dir>/artifacts`` (``mlruns/`` is gitignored)."""
+
+    enabled: bool = True
+    uri: str | None = None
+    dir: Path = Path("mlruns")
+    experiment: str = "ai-stock-trader"
+
+
 class Config(_Strict):
     tickers: list[str] = Field(default_factory=lambda: ["AAPL"], min_length=1)
     benchmark: str | None = "SPY"
@@ -163,6 +176,7 @@ class Config(_Strict):
     backtest: BacktestConfig = Field(default_factory=BacktestConfig)
     model: ModelConfig = Field(default_factory=ModelConfig)
     trading: TradingConfig = Field(default_factory=TradingConfig)
+    tracking: TrackingConfig = Field(default_factory=TrackingConfig)
     artifacts_dir: Path = Path("artifacts")
 
     @model_validator(mode="after")
@@ -184,7 +198,7 @@ class Config(_Strict):
     def experiment_hash(self) -> str:
         """Stable hash of everything that changes results (paths excluded)."""
         payload = self.model_dump(
-            mode="json", exclude={"artifacts_dir": True, "data": {"cache_dir"}}
+            mode="json", exclude={"artifacts_dir": True, "tracking": True, "data": {"cache_dir"}}
         )
         blob = json.dumps(payload, sort_keys=True).encode()
         return hashlib.sha256(blob).hexdigest()[:12]

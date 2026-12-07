@@ -7,9 +7,25 @@ import pandas as pd
 import pytest
 
 
-def make_bars(n: int = 900, seed: int = 0, start: str = "2015-01-02", drift: float = 0.0003):
+def nyse_sessions(start: str, n: int) -> pd.DatetimeIndex:
+    """First ``n`` NYSE sessions from ``start`` (exchange_calendars is offline)."""
+    from trader.data.calendar import sessions
+
+    idx = sessions(pd.Timestamp(start), pd.Timestamp(start) + pd.Timedelta(days=2 * n))
+    return idx[:n]
+
+
+def make_bars(
+    n: int = 900,
+    seed: int = 0,
+    start: str = "2015-01-02",
+    drift: float = 0.0003,
+    calendar: str = "nyse",
+):
+    """Synthetic OHLCV. ``calendar='nyse'`` uses real NYSE sessions; ``'bdays'`` uses
+    every weekday (includes NYSE holidays, like a futures or FX series)."""
     rng = np.random.default_rng(seed)
-    idx = pd.bdate_range(start, periods=n)
+    idx = nyse_sessions(start, n) if calendar == "nyse" else pd.bdate_range(start, periods=n)
     close = 100 * np.exp(np.cumsum(rng.normal(drift, 0.015, n)))
     open_ = close * np.exp(rng.normal(0, 0.004, n))
     high = np.maximum(open_, close) * (1 + rng.uniform(0, 0.01, n))
@@ -31,6 +47,13 @@ def universe() -> dict[str, pd.DataFrame]:
     different calendar (drops every 7th day) to exercise alignment."""
     spy = make_bars(seed=1)
     vix = make_bars(seed=2, drift=0.0)
-    fut = make_bars(seed=3)
+    fut = make_bars(seed=3, calendar="bdays")  # trades on some NYSE holidays
     fut = fut.iloc[[i for i in range(len(fut)) if i % 7 != 3]]
     return {"AAA": make_bars(seed=0), "SPY": spy, "^VIX": vix, "CL=F": fut}
+
+
+@pytest.fixture(autouse=True)
+def _isolated_mlflow(tmp_path, monkeypatch):
+    """Never write MLflow runs into the repo during tests."""
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path / 'mlflow.db'}")
+    monkeypatch.setenv("MLFLOW_DISABLE_AGENT_HINT", "1")

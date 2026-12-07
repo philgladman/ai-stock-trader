@@ -27,7 +27,7 @@ def build_features(
     columns: list[str] | None = None,
     max_ffill: int = 5,
 ) -> pd.DataFrame:
-    """Return features indexed by the target's trading days.
+    """Return features indexed by the target's session dates (``target.index``).
 
     ``context`` maps alias -> bars. Only the requested ``columns`` are returned
     (all available features if None); unknown names raise a ``KeyError`` so a
@@ -36,7 +36,7 @@ def build_features(
     parts = [technical_features(target)]
     for alias, bars in context.items():
         feats = context_features(bars["close"], alias)
-        parts.append(align_to_calendar(feats, target.index, max_ffill))
+        parts.append(align_to_calendar(feats, pd.DatetimeIndex(target.index), max_ffill))
     full = pd.concat(parts, axis=1)
     if columns is None:
         return full

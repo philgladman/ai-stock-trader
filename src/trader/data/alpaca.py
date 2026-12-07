@@ -63,9 +63,13 @@ def download_bars(
         adjustment=Adjustment.ALL,
         feed=DataFeed.IEX,
     )
-    bars = client.get_stock_bars(req).df
+    resp = client.get_stock_bars(req)
+    if isinstance(resp, dict):  # raw-data mode; not used here
+        raise TypeError("expected a BarSet from alpaca-py, got raw data")
+    bars: pd.DataFrame = resp.df
     out: dict[str, pd.DataFrame] = {}
     for t in tickers:
         if t in bars.index.get_level_values("symbol"):
-            out[t] = bars.xs(t, level="symbol")[["open", "high", "low", "close", "volume"]]
+            sym = bars.xs(t, level="symbol")
+            out[t] = pd.DataFrame(sym[["open", "high", "low", "close", "volume"]])
     return out

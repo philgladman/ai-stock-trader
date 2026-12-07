@@ -18,12 +18,13 @@ from pathlib import Path
 import pandas as pd
 
 from trader.config import Config, load_config
-from trader.data.store import load_bars
+from trader.data.store import cache_info, load_bars, snapshot_hash
 from trader.dataset import make_dataset
 from trader.features.build import required_context
+from trader.tracking import resolve_uri
 
 
-def _load(cfg: Config, args) -> tuple[dict, dict]:
+def _load(cfg: Config, args: argparse.Namespace) -> tuple[dict, dict]:
     context = required_context(cfg.features.columns, cfg.features.context)
     tickers = list(cfg.tickers) + list(context.values())
     if cfg.benchmark:
@@ -38,13 +39,15 @@ def _load(cfg: Config, args) -> tuple[dict, dict]:
     return bars, context
 
 
-def _config(args) -> Config:
+def _config(args: argparse.Namespace) -> Config:
     overrides = {}
     if getattr(args, "tickers", None):
         overrides["tickers"] = args.tickers
     cfg = load_config(args.config, **overrides)
     if getattr(args, "model", None):
         cfg.model.name = args.model
+    if getattr(args, "no_tracking", False):
+        cfg.tracking.enabled = False
     return cfg
 
 
@@ -56,16 +59,20 @@ def _fmt(df: pd.DataFrame, pct_cols: list[str]) -> str:
     return out.to_string(index=False, float_format=lambda v: f"{v:.2f}")
 
 
-def cmd_download(args) -> int:
+def cmd_download(args: argparse.Namespace) -> int:
     cfg = _config(args)
     args.refresh = True
     bars, _ = _load(cfg, args)
-    for t, b in bars.items():
-        print(f"{t:10s} {len(b):5d} bars  {b.index[0].date()} -> {b.index[-1].date()}")
+    for m in cache_info(bars, cfg.data):
+        print(
+            f"{m['ticker']:10s} {m['rows']:5d} bars  {m['first_date']} -> {m['last_date']}  "
+            f"downloaded {m['downloaded_at']}  hash {m['content_hash']}  {m['path']}"
+        )
+    print(f"snapshot {snapshot_hash(bars)}")
     return 0
 
 
-def cmd_features(args) -> int:
+def cmd_features(args: argparse.Namespace) -> int:
     cfg = _config(args)
     bars, context = _load(cfg, args)
     out_dir = Path(args.out)
@@ -79,17 +86,15 @@ def cmd_features(args) -> int:
     return 0
 
 
-def cmd_evaluate(args) -> int:
-    from trader.evaluate import log_trial, walk_forward
+def cmd_evaluate(args: argparse.Namespace) -> int:
+    from trader.evaluate import evaluate_config, trials_path
 
     cfg = _config(args)
     bars, context = _load(cfg, args)
-    bench = bars.get(cfg.benchmark) if cfg.benchmark else None
-    results = []
-    for t in cfg.tickers:
-        ds = make_dataset(t, bars, cfg, context)
-        res = walk_forward(ds, cfg, bench if t != cfg.benchmark else None)
-        results.append(res)
+    snapshot = snapshot_hash(bars)
+    results, trial_no, run = evaluate_config(cfg, bars, context, snapshot)
+    for res in results:
+        t = res["summary"]["ticker"]
         folds = pd.DataFrame(res["folds"])
         cols = [
             "fold", "test_start", "test_end", "gap_bars", "strat_total_return", "bh_total_return",
@@ -111,15 +116,17 @@ def cmd_evaluate(args) -> int:
         "\nholdout (not scored):",
         "; ".join(f"{s['ticker']} {s['holdout_period']}" for s in summary.to_dict("records")),
     )
-    n = log_trial(cfg, results)
-    print(f"\ntrial #{n} logged to {Path(cfg.artifacts_dir) / 'trials.jsonl'} "
-          f"(experiment {cfg.experiment_hash()}). Every config you try raises the bar for significance.")  # fmt: skip
+    n_trials = int(summary["n_trials"].iloc[0])
+    print(f"\ntrial #{trial_no} logged to {trials_path(cfg)} (experiment {cfg.experiment_hash()}, "
+          f"data snapshot {snapshot}). DSR counts {n_trials} distinct config x ticker trials.")  # fmt: skip
+    if run.active:
+        print(f"MLflow run {run.run_id} ({resolve_uri(cfg)})")
     if args.json:
         Path(args.json).write_text(json.dumps(results, indent=2, default=str))
     return 0
 
 
-def cmd_holdout(args) -> int:
+def cmd_holdout(args: argparse.Namespace) -> int:
     from trader.evaluate import score_holdout
 
     cfg = _config(args)
@@ -127,12 +134,18 @@ def cmd_holdout(args) -> int:
     bench = bars.get(cfg.benchmark) if cfg.benchmark else None
     for t in cfg.tickers:
         ds = make_dataset(t, bars, cfg, context)
-        rec = score_holdout(ds, cfg, bench if t != cfg.benchmark else None, force=args.force)
+        rec = score_holdout(
+            ds,
+            cfg,
+            bench if t != cfg.benchmark else None,
+            force=args.force,
+            data_snapshot=snapshot_hash(bars),
+        )
         print(json.dumps(rec, indent=2, default=str))
     return 0
 
 
-def cmd_train(args) -> int:
+def cmd_train(args: argparse.Namespace) -> int:
     from trader.evaluate import train_and_save
 
     cfg = _config(args)
@@ -144,14 +157,15 @@ def cmd_train(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="trader", description=__doc__.splitlines()[0])
+    p = argparse.ArgumentParser(prog="trader", description=(__doc__ or "trader").splitlines()[0])
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="command", required=True)
 
-    def common(sp):
+    def common(sp: argparse.ArgumentParser) -> argparse.ArgumentParser:
         sp.add_argument("-c", "--config", default="configs/default.yaml")
         sp.add_argument("--tickers", nargs="+", help="override config tickers")
         sp.add_argument("--offline", action="store_true", help="use cached bars only")
+        sp.add_argument("--no-tracking", action="store_true", help="skip MLflow logging")
         return sp
 
     common(

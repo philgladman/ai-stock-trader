@@ -1,0 +1,26 @@
+# Only the files the Dockerfile copies are needed; keep secrets and local state out.
+.git
+.github
+.venv
+venv
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.mypy_cache
+.ruff_cache
+*.egg-info
+build
+dist
+
+# local data, logs and tracking store
+data
+artifacts
+mlruns
+
+# secrets (the template is harmless and may be copied)
+.env
+.env.*
+*.env
+!.env.example
+
+tests
