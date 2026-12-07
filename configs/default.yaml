@@ -1,13 +1,17 @@
-# Default experiment: the original AAPL idea, re-run through the honest harness.
+# Default experiment: AAPL with the pre-registered (a-priori) feature set.
+# Features were chosen without looking at walk-forward or holdout results.
 # Every field is optional; see src/trader/config.py for defaults and validation.
 tickers: [AAPL]
 benchmark: SPY
 
 data:
-  source: yahoo        # yahoo | alpaca (needs the alpaca extra + ALPACA_* env vars)
+  source: yahoo        # yahoo | alpaca (needs the alpaca extra + paper/live env vars)
   period: 10y
   cache_dir: data/raw
   max_ffill_days: 5
+
+trading:
+  mode: paper          # live requires mode: live AND ALPACA_ALLOW_LIVE=1
 
 labels:
   horizon: 20          # bars held; label = open[t+1] -> open[t+1+20] return
@@ -32,4 +36,5 @@ backtest:
 model:
   name: hgb            # hgb | logreg | rf | knn
 
-# features.columns defaults to the legacy 20 (rolling VWAP instead of cumulative).
+# features.columns defaults to DEFAULT_FEATURES (technical + SPY/VIX context).
+# For the original 20 test-set-selected features, use configs/legacy_test_selected.yaml.

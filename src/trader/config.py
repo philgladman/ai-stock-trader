@@ -11,7 +11,40 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+# Market context used by the default, pre-registered feature set.
 DEFAULT_CONTEXT: dict[str, str] = {
+    "spy": "SPY",
+    "vix": "^VIX",
+}
+
+# Pre-registered technical + market-context features. Chosen a priori (no peer
+# stocks, no walk-forward or holdout peeking) so the same set works for any ticker.
+DEFAULT_FEATURES: list[str] = [
+    "ret_5d",
+    "ret_20d",
+    "ma_ratio_5_20",
+    "ma_ratio_50_200",
+    "close_ma200_ratio",
+    "macd_hist_pct",
+    "rsi_14",
+    "bb_pct",
+    "stoch_d",
+    "atr_pct",
+    "realized_vol_20",
+    "vol_ratio",
+    "obv_flow_20",
+    "vwap_ratio_20",
+    "spy_20d_pct_change",
+    "spy_ma200_ratio",
+    "vix_level",
+    "vix_zscore",
+]
+
+# The 20 columns from the original build script, with the cumulative `vwap_ratio`
+# replaced by a rolling 20-day VWAP ratio. The list appears to have been chosen
+# with test-set feature importance, so results on it are optimistic. Kept as
+# configs/legacy_test_selected.yaml, not the default.
+LEGACY_20_CONTEXT: dict[str, str] = {
     "spy": "SPY",
     "vix": "^VIX",
     "oil": "CL=F",
@@ -26,9 +59,6 @@ DEFAULT_CONTEXT: dict[str, str] = {
     "dis": "DIS",
 }
 
-# The 20 columns from the original build script, with the cumulative `vwap_ratio`
-# replaced by a rolling 20-day VWAP ratio. NOTE: the original list appears to have
-# been chosen with test-set feature importance, so results on it are optimistic.
 LEGACY_20_FEATURES: list[str] = [
     "vwap_ratio_20",
     "jpm_vol_20d",
@@ -70,7 +100,7 @@ class DataConfig(_Strict):
 
 class FeatureConfig(_Strict):
     context: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_CONTEXT))
-    columns: list[str] = Field(default_factory=lambda: list(LEGACY_20_FEATURES))
+    columns: list[str] = Field(default_factory=lambda: list(DEFAULT_FEATURES))
 
 
 class LabelConfig(_Strict):
@@ -117,6 +147,12 @@ class ModelConfig(_Strict):
     random_state: int = 42
 
 
+class TradingConfig(_Strict):
+    """Broker mode. Defaults to paper. Live requires this *and* ALPACA_ALLOW_LIVE=1."""
+
+    mode: Literal["paper", "live"] = "paper"
+
+
 class Config(_Strict):
     tickers: list[str] = Field(default_factory=lambda: ["AAPL"], min_length=1)
     benchmark: str | None = "SPY"
@@ -126,6 +162,7 @@ class Config(_Strict):
     cv: CVConfig = Field(default_factory=CVConfig)
     backtest: BacktestConfig = Field(default_factory=BacktestConfig)
     model: ModelConfig = Field(default_factory=ModelConfig)
+    trading: TradingConfig = Field(default_factory=TradingConfig)
     artifacts_dir: Path = Path("artifacts")
 
     @model_validator(mode="after")
