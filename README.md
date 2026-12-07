@@ -100,7 +100,7 @@ docker run --rm -v "$PWD/data:/app/data" -v "$PWD/artifacts:/app/artifacts" \
   -v "$PWD/mlruns:/app/mlruns" ai-stock-trader evaluate
 ```
 
-The image uses `python:3.13-slim` pinned by digest, installs `requirements.txt` with `--require-hashes`, runs as a non-root user (uid 10001) and contains no secrets. For `data.source: alpaca`, pass keys at run time with `--env-file .env`. CI builds the image on every PR.
+The image uses `python:3.13-slim` pinned by digest, installs `requirements.txt` with `--require-hashes`, runs as a non-root user (uid 10001) and contains no secrets. For `data.source: alpaca`, pass keys at run time with `--env-file .env`. CI builds and smoke-tests the image on every PR in a separate `build` job.
 
 ## Honest-evaluation rules
 

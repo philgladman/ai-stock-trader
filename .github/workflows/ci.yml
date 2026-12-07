@@ -47,11 +47,19 @@ jobs:
       - name: Test
         run: pytest
 
-      # One image build per PR is enough; it runs on a single matrix leg so no new
-      # required check is introduced.
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Build Docker image
-        if: matrix.python-version == '3.13'
+        run: docker build --pull -t ai-stock-trader:ci .
+
+      - name: Smoke test image
         run: |
-          docker build --pull -t ai-stock-trader:ci .
           docker run --rm ai-stock-trader:ci --help
           test "$(docker run --rm --entrypoint id ai-stock-trader:ci -u)" = "10001"

@@ -27,7 +27,9 @@ pytest && ruff check . && ruff format --check . && mypy
 pre-commit install            # optional: same hygiene/ruff/mypy checks on each commit
 ```
 
-- Each CI job runs: install locked deps, Lint (ruff), Type check (mypy on `src/trader`, config in `pyproject.toml`), Test (pytest). The py3.13 job also builds the Docker image and runs `trader --help` in it. Add new checks as steps inside the existing job; a new job is a new check name the repo owner must decide whether to require.
+- Each CI job runs: install locked deps, Lint (ruff), Type check (mypy on `src/trader`, config in `pyproject.toml`), Test (pytest).
+- A separate `build` job (check name `build`, runs in parallel) builds the Docker image, runs `trader --help` in it and checks it runs as uid 10001. Whether `build` is a required check on `main` is the repo owner's call.
+- Prefer adding new checks as steps inside an existing job; a new job is a new check name the repo owner must decide whether to require.
 - New code in `src/trader` needs type annotations (`disallow_untyped_defs`). Prefer fixing types over `# type: ignore`; unused ignores fail.
 - Tests use synthetic fixtures and must not need the network. MLflow is redirected to a temp store by an autouse fixture; tests must not write to the repo's `mlruns/`.
 
