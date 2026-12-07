@@ -1,0 +1,22 @@
+# gitleaks config: the default ruleset plus Alpaca credentials, which the
+# defaults only catch by accident (generic-api-key on a "secret = ..." line).
+title = "ai-stock-trader gitleaks config"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "alpaca-api-key-id"
+description = "Alpaca API key ID (PK = paper, AK = live)"
+regex = '''\b((?:PK|AK)[A-Z0-9]{18})\b'''
+secretGroup = 1
+entropy = 3.0
+keywords = ["pk", "ak"]
+
+[[rules]]
+id = "alpaca-api-secret-key"
+description = "Alpaca API secret key assigned to an ALPACA_/APCA_ variable"
+regex = '''(?i)(?:alpaca|apca)[\w.-]{0,40}?secret[\w.-]{0,20}?['"]?\s*(?:=|:|:=|=>)\s*['"]?([A-Za-z0-9/+]{40})\b'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["alpaca", "apca"]

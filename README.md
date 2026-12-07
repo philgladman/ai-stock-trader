@@ -54,9 +54,9 @@ trader evaluate --no-tracking                    # skip MLflow for a throwaway r
 pytest && ruff check . && ruff format --check . && mypy
 ```
 
-Optional: `pre-commit install` runs the same hygiene, ruff and mypy checks on every commit (`pre-commit run --all-files` to check everything).
+Optional: `pre-commit install` runs the hygiene hooks, gitleaks (on staged changes), ruff and mypy on every commit (`pre-commit run --all-files` to check everything; `pre-commit run gitleaks-history --hook-stage manual --all-files` scans the whole git history). Secret rules are gitleaks' defaults plus Alpaca key IDs and secrets (`.gitleaks.toml`).
 
-CI (pull requests only) runs Lint, Type check and Test on Python 3.12 and 3.13 in the `lint + test` jobs; the 3.13 job also runs the pre-commit hygiene hooks (ruff and mypy are skipped there because they have their own steps). A separate `build` job builds and smoke-tests the Docker image.
+CI (pull requests only) runs Lint, Type check and Test on Python 3.12 and 3.13 in the `lint + test` jobs; the 3.13 job also runs the pre-commit hygiene hooks (ruff and mypy are skipped there because they have their own steps) and a gitleaks secret scan of the full git history. A separate `build` job builds and smoke-tests the Docker image.
 
 `requirements.txt` (runtime) and `requirements-dev.txt` (adds pytest, ruff, mypy, pre-commit and stubs) are generated from `pyproject.toml` with hashes:
 
