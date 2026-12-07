@@ -43,8 +43,9 @@ def conform_to_sessions(bars: pd.DataFrame, code: str = "XNYS", ticker: str = "?
     if bars.empty:
         return bars
     cal_idx = sessions(bars.index[0], bars.index[-1], code)
-    extra = bars.index.difference(cal_idx)
-    missing = cal_idx.difference(bars.index)
+    idx = pd.DatetimeIndex(bars.index)
+    extra = idx.difference(cal_idx)
+    missing = cal_idx.difference(idx)
     if len(extra):
         log.warning("%s: dropping %d bars on non-%s-session dates", ticker, len(extra), code)
     if len(missing):

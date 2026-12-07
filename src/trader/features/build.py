@@ -36,7 +36,7 @@ def build_features(
     parts = [technical_features(target)]
     for alias, bars in context.items():
         feats = context_features(bars["close"], alias)
-        parts.append(align_to_calendar(feats, target.index, max_ffill))
+        parts.append(align_to_calendar(feats, pd.DatetimeIndex(target.index), max_ffill))
     full = pd.concat(parts, axis=1)
     if columns is None:
         return full

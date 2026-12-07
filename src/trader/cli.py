@@ -24,7 +24,7 @@ from trader.features.build import required_context
 from trader.tracking import resolve_uri
 
 
-def _load(cfg: Config, args) -> tuple[dict, dict]:
+def _load(cfg: Config, args: argparse.Namespace) -> tuple[dict, dict]:
     context = required_context(cfg.features.columns, cfg.features.context)
     tickers = list(cfg.tickers) + list(context.values())
     if cfg.benchmark:
@@ -39,7 +39,7 @@ def _load(cfg: Config, args) -> tuple[dict, dict]:
     return bars, context
 
 
-def _config(args) -> Config:
+def _config(args: argparse.Namespace) -> Config:
     overrides = {}
     if getattr(args, "tickers", None):
         overrides["tickers"] = args.tickers
@@ -59,7 +59,7 @@ def _fmt(df: pd.DataFrame, pct_cols: list[str]) -> str:
     return out.to_string(index=False, float_format=lambda v: f"{v:.2f}")
 
 
-def cmd_download(args) -> int:
+def cmd_download(args: argparse.Namespace) -> int:
     cfg = _config(args)
     args.refresh = True
     bars, _ = _load(cfg, args)
@@ -72,7 +72,7 @@ def cmd_download(args) -> int:
     return 0
 
 
-def cmd_features(args) -> int:
+def cmd_features(args: argparse.Namespace) -> int:
     cfg = _config(args)
     bars, context = _load(cfg, args)
     out_dir = Path(args.out)
@@ -86,7 +86,7 @@ def cmd_features(args) -> int:
     return 0
 
 
-def cmd_evaluate(args) -> int:
+def cmd_evaluate(args: argparse.Namespace) -> int:
     from trader.evaluate import evaluate_config, trials_path
 
     cfg = _config(args)
@@ -126,7 +126,7 @@ def cmd_evaluate(args) -> int:
     return 0
 
 
-def cmd_holdout(args) -> int:
+def cmd_holdout(args: argparse.Namespace) -> int:
     from trader.evaluate import score_holdout
 
     cfg = _config(args)
@@ -145,7 +145,7 @@ def cmd_holdout(args) -> int:
     return 0
 
 
-def cmd_train(args) -> int:
+def cmd_train(args: argparse.Namespace) -> int:
     from trader.evaluate import train_and_save
 
     cfg = _config(args)
@@ -157,11 +157,11 @@ def cmd_train(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="trader", description=__doc__.splitlines()[0])
+    p = argparse.ArgumentParser(prog="trader", description=(__doc__ or "trader").splitlines()[0])
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="command", required=True)
 
-    def common(sp):
+    def common(sp: argparse.ArgumentParser) -> argparse.ArgumentParser:
         sp.add_argument("-c", "--config", default="configs/default.yaml")
         sp.add_argument("--tickers", nargs="+", help="override config tickers")
         sp.add_argument("--offline", action="store_true", help="use cached bars only")

@@ -46,7 +46,9 @@ def _costs(cfg: Config) -> Costs:
     return Costs(cfg.backtest.commission_bps, cfg.backtest.slippage_bps)
 
 
-def _fit_predict(ds: Dataset, train: np.ndarray, test: np.ndarray, cfg: Config):
+def _fit_predict(
+    ds: Dataset, train: np.ndarray, test: np.ndarray, cfg: Config
+) -> tuple[Any, pd.Series]:
     model = make_model(cfg.model.name, cfg.model.params, cfg.model.random_state)
     model.fit(ds.X.iloc[train], ds.y.iloc[train].astype(int))
     pred = pd.Series(model.predict(ds.X.iloc[test]).astype(float), index=ds.X.index[test])
@@ -64,9 +66,14 @@ def score_window(
     costs = _costs(cfg)
     _, pred = _fit_predict(ds, train, test, cfg)
     bars = ds.bars.iloc[test]
-    run = dict(horizon=cfg.labels.horizon, costs=costs, initial_cash=bt.initial_cash)
     strat = run_backtest(
-        pred, bars, exit_rule=bt.exit_rule, position_fraction=bt.position_fraction, **run
+        pred,
+        bars,
+        horizon=cfg.labels.horizon,
+        costs=costs,
+        exit_rule=bt.exit_rule,
+        initial_cash=bt.initial_cash,
+        position_fraction=bt.position_fraction,
     )
     bh = buy_and_hold(bars, costs, bt.initial_cash)
 
@@ -100,9 +107,11 @@ def score_window(
                 run_backtest(
                     pd.Series(random_entry_signals(len(bars), buy_rate, rng), index=bars.index),
                     bars,
+                    horizon=cfg.labels.horizon,
+                    costs=costs,
                     exit_rule="time",
+                    initial_cash=bt.initial_cash,
                     position_fraction=bt.position_fraction,
-                    **run,
                 ).total_return
                 for _ in range(bt.n_random)
             ]

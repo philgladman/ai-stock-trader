@@ -5,6 +5,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from trader.backtest.engine import BacktestResult
+
 TRADING_DAYS = 252
 
 
@@ -29,7 +31,7 @@ def max_drawdown(equity: pd.Series) -> float:
     return float((equity / peak - 1).min())
 
 
-def performance(result, risk_free_rate: float = 0.0) -> dict[str, float]:
+def performance(result: BacktestResult, risk_free_rate: float = 0.0) -> dict[str, float]:
     eq = result.equity
     trades = result.trades
     n_trades = len(trades)
