@@ -93,6 +93,8 @@ class DataConfig(_Strict):
     start: date | None = None
     end: date | None = None
     cache_dir: Path = Path("data/raw")
+    # Exchange calendar (exchange_calendars code) that defines trading sessions.
+    calendar: str = "XNYS"
     # Max consecutive target-calendar days a context series may be forward-filled
     # (e.g. futures holidays). Forward-fill only ever uses past values.
     max_ffill_days: int = Field(default=5, ge=0)

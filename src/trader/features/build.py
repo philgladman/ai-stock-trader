@@ -27,7 +27,7 @@ def build_features(
     columns: list[str] | None = None,
     max_ffill: int = 5,
 ) -> pd.DataFrame:
-    """Return features indexed by the target's trading days.
+    """Return features indexed by the target's session dates (``target.index``).
 
     ``context`` maps alias -> bars. Only the requested ``columns`` are returned
     (all available features if None); unknown names raise a ``KeyError`` so a

@@ -1,20 +1,80 @@
-"""Align series that trade on different calendars onto the target's trading days."""
+"""Exchange trading calendar (NYSE by default) and point-in-time alignment.
+
+The master calendar is the exchange's real session schedule from
+``exchange_calendars`` (holidays, special closures such as 2018-12-05 and
+2025-01-09, early closes), not whatever days the target ticker happens to have.
+"""
 
 from __future__ import annotations
 
+import logging
+from functools import lru_cache
+
+import numpy as np
 import pandas as pd
 
+log = logging.getLogger(__name__)
 
-def align_to_calendar(
-    frame: pd.DataFrame | pd.Series, calendar: pd.DatetimeIndex, max_ffill: int = 5
-) -> pd.DataFrame | pd.Series:
-    """Reindex ``frame`` onto ``calendar`` using only past observations.
 
-    Compute features on each asset's *native* calendar first (so a 1-day change
-    is a real 1-bar change), then align. On a target day where the asset did not
-    trade (futures/FX holidays), carry the last known value forward for at most
-    ``max_ffill`` target days. Values are never back-filled.
+@lru_cache(maxsize=8)
+def _calendar(code: str):  # type: ignore[no-untyped-def]
+    import exchange_calendars as xc
+
+    return xc.get_calendar(code, start="1990-01-01")
+
+
+def sessions(start: pd.Timestamp, end: pd.Timestamp, code: str = "XNYS") -> pd.DatetimeIndex:
+    """Trading sessions in ``[start, end]`` as a tz-naive, normalised index."""
+    cal = _calendar(code)
+    start = max(pd.Timestamp(start).normalize(), cal.first_session)
+    end = min(pd.Timestamp(end).normalize(), cal.last_session)
+    out = cal.sessions_in_range(start, end)
+    idx = pd.DatetimeIndex(out).tz_localize(None) if out.tz is not None else pd.DatetimeIndex(out)
+    return idx.rename("date")
+
+
+def conform_to_sessions(bars: pd.DataFrame, code: str = "XNYS", ticker: str = "?") -> pd.DataFrame:
+    """Keep only bars dated on exchange sessions; report gaps and extras.
+
+    Bars on non-session dates (vendor artefacts, holiday prints) are dropped.
+    Missing sessions are *not* filled: there is no price to trade at, so the
+    row simply does not exist for the traded asset.
     """
-    union = frame.index.union(calendar)
-    filled = frame.reindex(union).ffill(limit=max_ffill) if max_ffill > 0 else frame.reindex(union)
-    return filled.reindex(calendar)
+    if bars.empty:
+        return bars
+    cal_idx = sessions(bars.index[0], bars.index[-1], code)
+    extra = bars.index.difference(cal_idx)
+    missing = cal_idx.difference(bars.index)
+    if len(extra):
+        log.warning("%s: dropping %d bars on non-%s-session dates", ticker, len(extra), code)
+    if len(missing):
+        log.warning("%s: %d %s sessions have no bar", ticker, len(missing), code)
+    return bars.loc[bars.index.isin(cal_idx)]
+
+
+def align_to_calendar[FrameT: (pd.DataFrame, pd.Series)](
+    frame: FrameT, calendar: pd.DatetimeIndex, max_ffill: int = 5
+) -> FrameT:
+    """As-of join of ``frame`` onto ``calendar`` using only past observations.
+
+    For each calendar date ``c`` take the row of ``frame`` with the latest date
+    ``<= c`` (never a later one). If that observation is more than ``max_ffill``
+    calendar sessions old, the value is NaN. Compute features on each asset's
+    *native* calendar first, then align with this function.
+    """
+    frame = frame.sort_index()
+    native = pd.DatetimeIndex(frame.index)
+    cal = pd.DatetimeIndex(calendar)
+    pos = native.searchsorted(cal, side="right") - 1  # last native row dated <= c
+    has_obs = pos >= 0
+    safe_pos = np.where(has_obs, pos, 0)
+    obs_dates = native[safe_pos]
+    # staleness in sessions: 0 if observed on c, 1 if on the previous session (or a
+    # non-session day between the previous session and c), ...
+    staleness = np.arange(len(cal)) + 1 - cal.searchsorted(obs_dates, side="right")
+    ok = has_obs & (staleness <= max_ffill)
+    out = frame.iloc[safe_pos]
+    out.index = cal
+    if isinstance(out, pd.Series):
+        return out.where(ok)
+    return out.where(pd.Series(ok, index=cal), axis=0)

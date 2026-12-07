@@ -18,7 +18,7 @@ from pathlib import Path
 import pandas as pd
 
 from trader.config import Config, load_config
-from trader.data.store import load_bars
+from trader.data.store import cache_info, load_bars, snapshot_hash
 from trader.dataset import make_dataset
 from trader.features.build import required_context
 
@@ -60,8 +60,12 @@ def cmd_download(args) -> int:
     cfg = _config(args)
     args.refresh = True
     bars, _ = _load(cfg, args)
-    for t, b in bars.items():
-        print(f"{t:10s} {len(b):5d} bars  {b.index[0].date()} -> {b.index[-1].date()}")
+    for m in cache_info(bars, cfg.data):
+        print(
+            f"{m['ticker']:10s} {m['rows']:5d} bars  {m['first_date']} -> {m['last_date']}  "
+            f"downloaded {m['downloaded_at']}  hash {m['content_hash']}  {m['path']}"
+        )
+    print(f"snapshot {snapshot_hash(bars)}")
     return 0
 
 
