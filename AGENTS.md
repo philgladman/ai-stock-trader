@@ -23,16 +23,19 @@ Conventions for anyone (human or agent) changing this repo.
 ```bash
 python -m pip install --require-hashes -r requirements-dev.txt
 python -m pip install --no-deps -e .
-pytest && ruff check . && ruff format --check .
+pytest && ruff check . && ruff format --check . && mypy
+pre-commit install            # optional: same hygiene/ruff/mypy checks on each commit
 ```
 
-Tests use synthetic fixtures and must not need the network.
+- Each CI job runs: install locked deps, Lint (ruff), Type check (mypy on `src/trader`, config in `pyproject.toml`), Test (pytest). The py3.13 job also builds the Docker image and runs `trader --help` in it. Add new checks as steps inside the existing job; a new job is a new check name the repo owner must decide whether to require.
+- New code in `src/trader` needs type annotations (`disallow_untyped_defs`). Prefer fixing types over `# type: ignore`; unused ignores fail.
+- Tests use synthetic fixtures and must not need the network. MLflow is redirected to a temp store by an autouse fixture; tests must not write to the repo's `mlruns/`.
 
 ## Package and CLI
 
-Layout is `src/trader/`: `data/`, `features/`, `labels.py`, `cv.py`, `models.py`, `dataset.py`, `backtest/`, `evaluate.py`, `alpaca_auth.py`, `cli.py`, `config.py`. Typed config lives in `configs/*.yaml`.
+Layout is `src/trader/`: `data/` (`store.py`, `calendar.py`, sources), `features/`, `labels.py`, `cv.py`, `models.py`, `dataset.py`, `backtest/`, `evaluate.py`, `tracking.py`, `alpaca_auth.py`, `cli.py`, `config.py`. Typed config lives in `configs/*.yaml`.
 
-Install (Python 3.12+). Runtime lock is `requirements.txt`; dev lock (pytest, ruff) is `requirements-dev.txt`. Both are hash-pinned from `pyproject.toml` via `uv pip compile`. The `alpaca` extra (`alpaca-py`) is optional.
+Install (Python 3.12+). Runtime lock is `requirements.txt`; dev lock (adds pytest, ruff, mypy, pre-commit, stubs) is `requirements-dev.txt`. After changing dependencies in `pyproject.toml`, regenerate both with the `uv pip compile` commands in the README. Both are hash-pinned from `pyproject.toml` via `uv pip compile`. The `alpaca` extra (`alpaca-py`) is optional.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
@@ -41,7 +44,12 @@ python -m pip install --no-deps -e .          # runtime only: -r requirements.tx
 # optional Alpaca SDK: pip install -e '.[alpaca]'
 ```
 
-`trader` subcommands: `download`, `features`, `evaluate`, `holdout`, `train`. Examples: `trader evaluate`, `trader evaluate -c configs/multi_ticker.yaml`. Generated bars and results go in `data/` and `artifacts/`, which are gitignored; rebuild them with the CLI, do not commit them.
+`trader` subcommands: `download`, `features`, `evaluate`, `holdout`, `train`. Examples: `trader evaluate`, `trader evaluate -c configs/multi_ticker.yaml`. Generated bars, results and the MLflow store go in `data/`, `artifacts/` and `mlruns/`, which are gitignored; rebuild them with the CLI, do not commit them.
+
+- Bar cache: `data/raw/<source>/1d/<TICKER>.parquet`, with provenance (source, download time, content hash) in the Parquet schema metadata. Read and write it only through `trader.data.store`.
+- Calendar: the traded ticker is conformed to NYSE sessions (`exchange_calendars`, `XNYS`); context series are joined as of each session with `align_to_calendar`. Never back-fill.
+- Tracking: evaluate, holdout and train log MLflow runs (default `sqlite:///mlruns/mlflow.db`; override with `tracking.uri` or `MLFLOW_TRACKING_URI`; `--no-tracking` to skip). Keep `tracking` out of the experiment hash.
+- Docker: `Dockerfile` (python:3.13-slim by digest, hash-locked deps, non-root, entrypoint `trader`). Never bake secrets into the image; pass them with `--env-file`. Bump the base digest deliberately.
 
 ## Features and evaluation
 
@@ -52,7 +60,7 @@ python -m pip install --no-deps -e .          # runtime only: -r requirements.tx
 - Walk-forward is purged and embargoed: `cv.embargo` must be `>= horizon + 1` (config rejects anything smaller).
 - Locked holdout is the most recent `holdout_bars` (default 252, ~12 months). It is excluded from every fold. `trader holdout` scores it once; a second scoring is refused unless you pass `--force`.
 - Backtest fills at the next open, with `commission_bps` + `slippage_bps` per side (5 + 5 default). Report vs target buy-and-hold (same timing and costs), SPY, and exposure-matched random entry.
-- Every `trader evaluate` run appends to `artifacts/trials.jsonl`. Report the trial count with results. Do not score the holdout to compare configs.
+- Every `trader evaluate` run appends to `artifacts/trials.jsonl` (with its MLflow run id and data snapshot hash). Summaries report `n_trials` (distinct config x ticker pairs in the log), `psr`, `dsr` and `sr0_annual`. Report `n_trials` and DSR with any result, and do not delete or rewrite the trial log to make results look better. Do not score the holdout to compare configs; the guard lives in `artifacts/holdout_log.jsonl`.
 
 ## Alpaca credentials
 
