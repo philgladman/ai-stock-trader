@@ -138,9 +138,15 @@ class BacktestConfig(_Strict):
     commission_bps: float = Field(default=5.0, ge=0)
     slippage_bps: float = Field(default=5.0, ge=0)
     exit_rule: Literal["time", "signal", "time_or_signal"] = "time"
-    risk_free_rate: float = Field(default=0.0, ge=0)
-    n_random: int = Field(default=100, ge=0)
-    seed: int = 42
+    # Uninvested cash earns the 3-month T-bill (FRED DTB3, lagged one session);
+    # Sharpe, PSR and DSR are measured against it. "zero" is for tests only.
+    cash: Literal["dtb3", "zero"] = "dtb3"
+    cash_crosscheck_bps: float = Field(default=10.0, ge=0)  # flag DTB3 vs ^IRX gaps
+    # Random portfolios matched on exposure and turnover (same round trips and
+    # holding lengths, random timing), through the same ledger. Statistic: net
+    # Sharpe vs cash; p = (1 + draws >= candidate) / (n_random + 1).
+    n_random: int = Field(default=1000, ge=0)
+    seed: int = 20261207
 
 
 class ModelConfig(_Strict):

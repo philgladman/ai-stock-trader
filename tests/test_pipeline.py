@@ -34,25 +34,37 @@ def cfg(tmp_path):
     )
 
 
-def test_walk_forward_end_to_end(universe, cfg):
+def test_walk_forward_end_to_end(universe, cfg, cash):
     ds = make_dataset("AAA", universe, cfg, CONTEXT)
-    res = walk_forward(ds, cfg, universe["SPY"])
+    res = walk_forward(ds, cfg, universe["SPY"], cash)
     s = res["summary"]
     assert s["folds"] == 3
     for f in res["folds"]:
         assert f["gap_bars"] >= cfg.embargo
-        assert "excess_vs_bh" in f and "excess_vs_random" in f and "excess_vs_bench" in f
+        assert "excess_vs_bh" in f and "excess_vs_bench" in f
+    for k in ("excess_vs_bh", "excess_vs_bench", "excess_vs_cash", "random_p_value"):
+        assert k in s
+    assert s["random_draws"] == 5 and 0 < s["random_p_value"] <= 1
+    assert s["cash_source"] == "fixture:DTB3" and s["oos_cash_total_return"] > 0
+    assert s["oos_sessions"] == sum(f["n_test"] for f in res["folds"])
     assert "locked" in s["holdout_period"]
 
 
-def test_holdout_scores_once_then_refuses(universe, cfg):
+def test_holdout_scores_once_then_refuses(universe, cfg, cash):
     ds = make_dataset("AAA", universe, cfg, CONTEXT)
-    rec = score_holdout(ds, cfg)
-    assert rec["metrics"]["n_test"] == 120
-    assert rec["metrics"]["gap_bars"] >= cfg.embargo
+    rec = score_holdout(ds, cfg, cash=cash)
+    assert rec["metrics"]["oos_sessions"] == 120
+    assert rec["window_diagnostics"]["n_test"] == 120
+    assert rec["window_diagnostics"]["gap_bars"] >= cfg.embargo
     with pytest.raises(RuntimeError, match="already scored"):
+        score_holdout(ds, cfg, cash=cash)
+    assert score_holdout(ds, cfg, force=True, cash=cash)["prior_scores"] == 1
+
+
+def test_dtb3_config_requires_a_cash_series(universe, cfg):
+    ds = make_dataset("AAA", universe, cfg, CONTEXT)
+    with pytest.raises(ValueError, match="cash"):
         score_holdout(ds, cfg)
-    assert score_holdout(ds, cfg, force=True)["prior_scores"] == 1
 
 
 def test_train_writes_model_card(universe, cfg):

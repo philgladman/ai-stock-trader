@@ -18,6 +18,7 @@ from pathlib import Path
 import pandas as pd
 
 from trader.config import Config, load_config
+from trader.data.rates import IRX, CashRate, load_cash_rate
 from trader.data.store import cache_info, load_bars, snapshot_hash
 from trader.dataset import make_dataset
 from trader.features.build import required_context
@@ -39,6 +40,37 @@ def _load(cfg: Config, args: argparse.Namespace) -> tuple[dict, dict]:
     return bars, context
 
 
+def _cash(cfg: Config, args: argparse.Namespace, bars: dict) -> CashRate | None:
+    """FRED DTB3 cash returns on the sessions spanned by ``bars`` (None if disabled)."""
+    if cfg.backtest.cash != "dtb3":
+        return None
+    from trader.data.calendar import sessions
+
+    first = min(b.index[0] for b in bars.values() if len(b))
+    last = max(b.index[-1] for b in bars.values() if len(b))
+    irx = None
+    if cfg.data.source == "yahoo":  # cross-check / fallback; never fatal
+        try:
+            irx = load_bars([IRX], cfg.data, offline=args.offline)[IRX]["close"]
+        except Exception as exc:
+            logging.getLogger(__name__).warning("no ^IRX cross-check: %s", exc)
+    return load_cash_rate(
+        sessions(first, last, cfg.data.calendar),
+        cfg.data.cache_dir,
+        offline=args.offline,
+        irx=irx,
+        tolerance_bps=cfg.backtest.cash_crosscheck_bps,
+        max_ffill=cfg.data.max_ffill_days,
+    )
+
+
+def _snapshot(bars: dict, cash: CashRate | None) -> str:
+    frames = dict(bars)
+    if cash is not None:
+        frames["__cash__"] = cash.returns.to_frame()
+    return snapshot_hash(frames)
+
+
 def _config(args: argparse.Namespace) -> Config:
     overrides = {}
     if getattr(args, "tickers", None):
@@ -56,6 +88,8 @@ def _fmt(df: pd.DataFrame, pct_cols: list[str]) -> str:
     for c in pct_cols:
         if c in out:
             out[c] = out[c].map(lambda v: f"{v * 100:+.2f}%" if pd.notna(v) else "n/a")
+    if "random_p_value" in out:  # resolves to 1/(n+1); two decimals would print 0.00
+        out["random_p_value"] = out["random_p_value"].map(lambda v: f"{v:.3f}")
     return out.to_string(index=False, float_format=lambda v: f"{v:.2f}")
 
 
@@ -91,27 +125,55 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
 
     cfg = _config(args)
     bars, context = _load(cfg, args)
-    snapshot = snapshot_hash(bars)
-    results, trial_no, run = evaluate_config(cfg, bars, context, snapshot)
+    cash = _cash(cfg, args, bars)
+    snapshot = _snapshot(bars, cash)
+    results, trial_no, run = evaluate_config(cfg, bars, context, snapshot, cash)
     for res in results:
         t = res["summary"]["ticker"]
         folds = pd.DataFrame(res["folds"])
         cols = [
             "fold", "test_start", "test_end", "gap_bars", "strat_total_return", "bh_total_return",
-            "excess_vs_bh", "excess_vs_bench", "excess_vs_random", "strat_sharpe", "bh_sharpe",
+            "excess_vs_bh", "excess_vs_bench", "strat_sharpe", "bh_sharpe",
             "strat_max_drawdown", "strat_n_trades", "strat_hit_rate", "buy_rate", "accuracy",
         ]  # fmt: skip
         cols = [c for c in cols if c in folds]
         pct = [c for c in cols if c not in ("fold", "test_start", "test_end", "gap_bars",
                                             "strat_n_trades", "strat_sharpe", "bh_sharpe")]  # fmt: skip
-        print(f"\n=== {t}: purged walk-forward ({cfg.model.name}, embargo {cfg.embargo} bars, "
+        print(f"\n=== {t}: per-fold diagnostics, each fold simulated on its own "
+              f"({cfg.model.name}, embargo {cfg.embargo} bars, "
               f"{cfg.backtest.commission_bps + cfg.backtest.slippage_bps:g} bps/side) ===")  # fmt: skip
         print(_fmt(folds[cols], pct))
     summary = pd.DataFrame([r["summary"] for r in results])
-    print("\n=== Summary (out-of-sample, development period only) ===")
-    scols = [c for c in summary.columns if c not in ("dev_period", "holdout_period")]
-    pct = [c for c in scols if any(k in c for k in ("excess", "cagr", "max_dd", "exposure", "hit"))]
-    print(_fmt(summary[scols], pct))
+    first = summary.iloc[0]
+    print(
+        f"\n=== Continuous out-of-sample ledger {first['oos_start']} -> {first['oos_end']} "
+        f"({int(first['oos_sessions'])} sessions; dev period only; cash "
+        f"{first.get('cash_source', 'zero')} at {first['cash_yield'] * 100:.2f}%/yr) ==="
+    )
+    main = [
+        "ticker", "oos_strat_total_return", "oos_bh_total_return", "oos_bench_total_return",
+        "oos_cash_total_return", "excess_vs_bh", "excess_vs_bench", "oos_strat_cagr",
+        "oos_bh_cagr", "oos_strat_sharpe", "oos_bh_sharpe", "oos_bench_sharpe",
+        "oos_strat_max_dd", "oos_bh_max_dd", "mean_exposure", "total_trades",
+    ]  # fmt: skip
+    stats = [
+        "ticker", "random_p_value", "random_percentile", "random_median_sharpe",
+        "excess_vs_random", "turnover_per_year", "hit_rate", "n_trials", "psr", "dsr",
+        "sr0_annual", "folds_beating_bh", "mean_fold_excess_vs_bh",
+    ]  # fmt: skip
+    for cols in (main, stats):
+        cols = [c for c in cols if c in summary]
+        pct = [c for c in cols if any(k in c for k in ("return", "excess", "cagr", "max_dd",
+                                                       "exposure", "hit", "percentile"))]  # fmt: skip
+        print(_fmt(summary[cols], pct))
+        print()
+    print("Sharpe is net of costs and in excess of cash. Per-fold numbers are diagnostics only.")
+    if "random_draws" in summary:
+        print(f"Random portfolios: {int(first['random_draws'])} draws matched on exposure and "
+              f"turnover (seed {cfg.backtest.seed}); p = (1 + draws >= candidate) / (n + 1).")  # fmt: skip
+    if "cash_crosscheck_over_tol" in summary:
+        print(f"Cash cross-check vs ^IRX: {int(first['cash_crosscheck_over_tol'])} sessions over "
+              f"{cfg.backtest.cash_crosscheck_bps:g} bps (max {first['cash_crosscheck_max_bps']:.1f} bps).")  # fmt: skip
     print(
         "\nholdout (not scored):",
         "; ".join(f"{s['ticker']} {s['holdout_period']}" for s in summary.to_dict("records")),
@@ -131,6 +193,7 @@ def cmd_holdout(args: argparse.Namespace) -> int:
 
     cfg = _config(args)
     bars, context = _load(cfg, args)
+    cash = _cash(cfg, args, bars)
     bench = bars.get(cfg.benchmark) if cfg.benchmark else None
     for t in cfg.tickers:
         ds = make_dataset(t, bars, cfg, context)
@@ -139,7 +202,8 @@ def cmd_holdout(args: argparse.Namespace) -> int:
             cfg,
             bench if t != cfg.benchmark else None,
             force=args.force,
-            data_snapshot=snapshot_hash(bars),
+            data_snapshot=_snapshot(bars, cash),
+            cash=cash,
         )
         print(json.dumps(rec, indent=2, default=str))
     return 0
