@@ -54,3 +54,31 @@ src = ["src", "tests"]
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "NPY", "PD002"]
 ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["src/trader"]
+mypy_path = "src"
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+no_implicit_optional = true
+strict_equality = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_unused_configs = true
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+# Third-party packages without type information.
+module = [
+    "alpaca.*",
+    "exchange_calendars.*",
+    "joblib.*",
+    "mlflow.*",
+    "pyarrow.*",
+    "scipy.*",
+    "sklearn.*",
+    "yfinance.*",
+]
+ignore_missing_imports = true
