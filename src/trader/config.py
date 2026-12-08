@@ -93,6 +93,9 @@ class DataConfig(_Strict):
     start: date | None = None
     end: date | None = None
     cache_dir: Path = Path("data/raw")
+    # Immutable content-addressed bar versions and per-run input manifests
+    # (trader.data.snapshots). A storage location, so not part of experiment_hash.
+    snapshot_dir: Path = Path("data/snapshots")
     # Exchange calendar (exchange_calendars code) that defines trading sessions.
     calendar: str = "XNYS"
     # Max consecutive target-calendar days a context series may be forward-filled
@@ -213,7 +216,12 @@ class Config(_Strict):
     def experiment_hash(self) -> str:
         """Stable hash of everything that changes results (paths excluded)."""
         payload = self.model_dump(
-            mode="json", exclude={"artifacts_dir": True, "tracking": True, "data": {"cache_dir"}}
+            mode="json",
+            exclude={
+                "artifacts_dir": True,
+                "tracking": True,
+                "data": {"cache_dir", "snapshot_dir"},
+            },
         )
         blob = json.dumps(payload, sort_keys=True).encode()
         return hashlib.sha256(blob).hexdigest()[:12]
