@@ -23,9 +23,9 @@ beautifulsoup4==4.15.0 \
     --hash=sha256:288e3ca7d54b06f2ac191970bc275c1939cb46d450b255bf6718b04aa37ab4f7 \
     --hash=sha256:d6f88de62e1d4e38ecb1077eb9724cd0eff29d2a08ca16a401e9b9e93f117cf9
     # via yfinance
-cachetools==7.3.6 \
-    --hash=sha256:19ffdb620f3bca019c2d504537644053200307889a2da225ce7bc1ab769ab309 \
-    --hash=sha256:93d62f8014df81de88139ebf3dff42534e0d448f69369d1817d9f4eca11f0162
+cachetools==8.0.5 \
+    --hash=sha256:bfde872a3964b249d4d8ff61a426010e44b2fa95c1984685831f84ceb678dca6 \
+    --hash=sha256:cc2dbc2ee6c37e275b479eb2d3600582ac084a2018c19d2365be32f039264300
     # via mlflow-skinny
 certifi==2026.11.20 \
     --hash=sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f \
