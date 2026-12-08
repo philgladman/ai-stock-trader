@@ -3,20 +3,21 @@
 # run time with --env-file (paper by default; see .env.example).
 #
 #   docker build -t ai-stock-trader .
+#   docker build --build-arg REQUIREMENTS=requirements-alpaca.txt -t ai-stock-trader:alpaca .
 #   docker run --rm -v "$PWD/data:/app/data" -v "$PWD/artifacts:/app/artifacts" \
 #     -v "$PWD/mlruns:/app/mlruns" ai-stock-trader evaluate
 
-ARG PYTHON_IMAGE=python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+# Base image pinned by digest, written out in both FROM lines so Dependabot can bump it.
 
 # --- build the project wheel (the build backend never reaches the runtime image)
-FROM ${PYTHON_IMAGE} AS build
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS build
 WORKDIR /src
 COPY pyproject.toml README.md ./
 COPY src ./src
 RUN python -m pip wheel --no-cache-dir --no-deps --wheel-dir /wheels .
 
 # --- runtime
-FROM ${PYTHON_IMAGE}
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -25,7 +26,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MLFLOW_DISABLE_AGENT_HINT=1
 
 # Locked, hash-checked dependencies first so this layer caches across code changes.
-COPY requirements.txt /tmp/requirements.txt
+# The default research lock has no broker SDK; build with
+# --build-arg REQUIREMENTS=requirements-alpaca.txt for `data.source: alpaca`.
+ARG REQUIREMENTS=requirements.txt
+COPY ${REQUIREMENTS} /tmp/requirements.txt
 RUN python -m pip install --require-hashes -r /tmp/requirements.txt \
     && rm /tmp/requirements.txt
 
