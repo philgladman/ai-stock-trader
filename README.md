@@ -16,7 +16,10 @@ src/trader/
   models.py          model registry; a fresh sklearn pipeline per fold
   dataset.py         features + labels + bars for one ticker
   backtest/          ledger.py (one continuous OOS ledger, random portfolios), engine.py (per-window fills), costs.py, metrics.py (incl. PSR / deflated Sharpe)
-  evaluate.py        walk-forward, holdout scoring, training + model card, trial log
+  evaluate.py        walk-forward, holdout scoring, training + model card
+  trials.py          fixed trial ledger and DSR trial counts
+  holdout_guard.py   one-shot claim for the pinned holdout
+  prereg/            locked Phase 2 pre-registration and committed trial log
   tracking.py        MLflow runs for evaluate / holdout / train
   cli.py             `trader` command
 configs/             default.yaml (AAPL, pre-registered features), multi_ticker.yaml, legacy_test_selected.yaml (optimistic)
@@ -95,7 +98,7 @@ pip install mlflow   # full package, adds the UI server
 mlflow ui --backend-store-uri sqlite:///mlruns/mlflow.db --default-artifact-root mlruns/artifacts
 ```
 
-`artifacts/trials.jsonl` and `artifacts/holdout_log.jsonl` remain the source of truth for trial counting and the holdout guard; each record carries its MLflow run id.
+The trial ledger and the holdout guard log are in fixed locations, independent of `artifacts_dir`: the committed trial record `src/trader/prereg/trial_ledger.jsonl` plus the runtime logs `ledgers/trials.jsonl` and `ledgers/holdout_log.jsonl` (git-ignored; back them up). Each record carries its MLflow run id and a run manifest. The old `artifacts/trials.jsonl` and `artifacts/holdout_log.jsonl` are historical only.
 
 ### Docker
 
@@ -117,14 +120,44 @@ These rules are enforced in code and covered by tests. Changing them invalidates
 3. **Context assets are aligned without peeking.** Each asset's features are computed on its own calendar, then forward-filled onto the target's trading days, for at most `max_ffill_days`. Nothing is ever back-filled.
 4. **Labels match execution.** The label at t is `open[t+1+h] / open[t+1] - 1`, the exact return of a trade signalled at close t, filled at the next open and time-exited h bars later. It depends on prices up to t+h+1, the label span.
 5. **Purge and embargo.** In every walk-forward fold, each training label ends before the test window starts, and the gap is at least `embargo` bars. Config validation rejects `embargo < horizon + 1`.
-6. **Locked holdout.** The most recent `holdout_bars` (default 252, about 12 months), plus an embargo before them, are excluded from every fold. `trader holdout` trains on the purged development set and scores the holdout once. Every scoring run is logged in `artifacts/holdout_log.jsonl`, and a second scoring of the same window is refused unless you pass `--force`. Pick features, labels and models on walk-forward results only.
+6. **Locked holdout, pinned by date.** The holdout is 2025-12-04 to 2026-12-04, fixed in the pre-registration (`src/trader/prereg/phase2.yaml`). Development out-of-sample ends 2025-11-03, with 21 embargo sessions before the holdout. Earlier the holdout was "the last 252 cached rows", so every data refresh moved it. Research commands (`features`, `evaluate`, `train`) cut every series before 2025-12-04. `trader holdout` is the only path that reads it: it takes a file lock, writes a claim record before scoring, and refuses if the pinned holdout was already claimed or scored unless you pass `--force` (recorded as forced). `trader train --include-holdout` is refused until then. Pick features, labels and models on walk-forward results only.
 7. **Realistic fills and costs.** Signals are known at the close and fill at the next open. Costs are `commission_bps` plus `slippage_bps` per side, 5 + 5 by default, charged only on real trades. A signal on the last bar is never filled. A position still open at the end of the out-of-sample period is sold at the last close, net of costs.
 8. **One continuous ledger.** Walk-forward folds only decide which model makes each dated prediction. All out-of-sample predictions are replayed through one account (`trader.backtest.ledger`): positions and cash carry across fold boundaries, idle cash earns the T-bill rate, and there is one daily equity curve. Compounding separately simulated folds, each starting in cash and sold at its last close, dropped the returns between folds: AAPL buy-and-hold over 2022-08-03 to 2025-11-03 was +71.0% stitched against +64.5% for real. Per-fold numbers (`folds_beating_bh`, `mean_fold_excess_vs_bh` and the per-fold table) are diagnostics only.
 9. **Benchmarks through the same ledger.** Target buy-and-hold, SPY buy-and-hold and all-cash run through the same ledger, costs and cash rate. The skill test is `n_random` (default 1,000, seed 20261207) random portfolios matched on exposure and turnover: the same number of round trips with the same holding lengths, placed at random times under the same rules. The statistic is net Sharpe vs cash, and `random_p_value` = (1 + draws at or above the candidate) / (n + 1). Beating them is what shows timing skill rather than just being invested.
-10. **Every trial counts.** Each `trader evaluate` run appends its config, data snapshot and results to `artifacts/trials.jsonl`. With enough configs, something always looks good by luck, so every summary reports the **deflated Sharpe ratio** (Bailey & López de Prado, 2014). `n_trials` is the number of distinct (config, ticker) pairs in the log, so re-running an identical config is not a new trial. `sr0_annual` is the Sharpe a best-of-`n_trials` search would reach by luck, estimated from the spread of the logged Sharpes. All Sharpe ratios are net of costs and in excess of cash. `psr` is the probability that the true excess Sharpe is above zero, and `dsr` the probability that it is above `sr0_annual`, both adjusted for skew, fat tails and sample length. Trials logged before the continuous ledger stored stitched Sharpe ratios against zero; they still count towards `n_trials`. A DSR below 0.95 means the result is not distinguishable from selection luck.
+10. **Every trial counts.** Each `trader evaluate` run appends its config, code hash, run manifest, data snapshot and results to the fixed trial ledger (`ledgers/trials.jsonl`; the committed history is `src/trader/prereg/trial_ledger.jsonl`). With enough configs, something always looks good by luck, so every summary reports the **deflated Sharpe ratio** (Bailey & López de Prado, 2014). A trial is one distinct (config, code hash, ticker), so re-running an identical config on identical code is not a new trial, but changing the code is. Two DSRs are computed. `dsr_phase2_only` counts Phase 2 trials only, with N at least 1 and the cross-trial Sharpe variance floored at an annualised SD of 0.36. `dsr_all_trials` counts every logged trial, including the 21 retired single-ticker trials from before the continuous ledger and trials #13 and #14; its cross-trial variance uses all of those Sharpes, floored the same way. The headline `dsr` depends on the run: only a registered Phase 2 trial (`trader evaluate --phase2`, logged with `trial_class: phase2`) gets `dsr_phase2_only` as its headline. Every other run is exploratory, and its headline `dsr` is the all-trials-deflated `dsr_all_trials`; `dsr_phase2_only` is then a labelled secondary column. An undeflated N = 1 DSR is never the headline of an exploratory run. The summary records which one is the headline in `dsr_headline`. All Sharpe ratios are net of costs and in excess of cash. A DSR below 0.95 means the result is not distinguishable from selection luck.
 11. **Fresh models per fold.** Pipelines (median imputer, scaler, model) are built new for every fit, and imputation statistics come from training rows only.
 
 Known limits that remain: yfinance is unofficial and its adjusted history changes after dividends, which is why model cards store a `bars_hash` and runs log a data snapshot hash. Results are fragile to that: a re-download whose prices differed by at most 0.0002 moved AAPL from +4.23% (4 of 5 folds) to +3.88% (3 of 5). The tickers are a hindsight universe, picked in 2026. The default feature set is pre-registered (technical plus SPY and VIX, no peer stocks). The original 20 features, in `configs/legacy_test_selected.yaml`, were chosen with test-set importance; treat those results as optimistic. Context series close at different times, but because fills happen at the next open, everything used was public before the fill.
+
+## Phase 2 pre-registration and trial log
+
+`src/trader/prereg/phase2.yaml` records the Phase 2 design before any Phase 2 result exists. It lives inside the package so the wheel and the Docker image carry it. It locks when this PR merges; changing a value afterwards is a new pre-registration.
+
+| Item | Pre-registered value |
+| --- | --- |
+| Portfolio | Top K = 50, equal weight (2% each), rebalanced every 20 sessions |
+| Label | Cross-sectional rank of the 20-session open-to-open return (20-day horizon kept by reasoning, not searched) |
+| Model | One HistGradientBoosting regressor, refit annually on an expanding window |
+| Missing sessions | Skipped |
+| Costs | 10 bps per side (5 commission + 5 slippage); 20 bps per side stress test, reported only |
+| Eligibility | Price ≥ $5, 60-day median dollar volume ≥ $10M, ≥ 252 sessions of history |
+| Cash | FRED DTB3 |
+| Pass bar | DSR ≥ 0.95 after costs vs cash, beats SPY, beats matched random portfolios at p < 0.05 |
+| Test window | Dev out-of-sample 2015-01-02 to 2025-11-03 |
+| Holdout | 2025-12-04 to 2026-12-04, scored once, as a confirmation |
+| Old trials | The 21 old single-ticker trials are retired; the DSR is also reported counting them |
+
+**Holdout confirmation rule (confirmed by the repo owner on 2026-12-07, as written):** the holdout is scored once. Proceed to paper trading only if the holdout net return beats cash **and** the candidate ranks above the median random portfolio. A failed confirmation stops the project (`holdout_confirmation.status: confirmed`).
+
+**Trial log.** `src/trader/prereg/trial_ledger.jsonl` is the committed record of the 14 runs logged before the lock:
+
+| Trial | Classification | Notes |
+| --- | --- | --- |
+| #1-#12 | Retired exploratory | 21 distinct (config, ticker) single-ticker trials, stitched folds, Sharpe vs zero |
+| #13 | Accidental exploratory | MLflow run `12d007fd`, 4:03 PM ET on 2026-12-07. Read `main`'s configs (100 random portfolios) and used the Yahoo `^IRX` cash fallback because FRED timed out. Counts as a trial. |
+| #14 | Clean exploratory | MLflow run `4bf25491`, two minutes later. FRED DTB3 cash, 1,000 random portfolios. |
+
+Together they are 33 distinct trials, all exploratory. No Phase 2 trial has been run. Early trials have no MLflow id, so MLflow cannot rebuild the count on its own; the committed ledger is the record.
 
 ## Baseline results
 

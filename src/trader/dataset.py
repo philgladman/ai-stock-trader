@@ -20,6 +20,9 @@ class Dataset:
     y: pd.Series
     bars: pd.DataFrame
     label_end: np.ndarray
+    # (dev_end, holdout_start) from the pre-registered holdout dates; None = the
+    # legacy "last cv.holdout_bars rows" rule (tests with synthetic dates only).
+    bounds: tuple[int, int] | None = None
 
     @property
     def has_label(self) -> np.ndarray:
@@ -27,14 +30,23 @@ class Dataset:
 
 
 def make_dataset(
-    ticker: str, bars: dict[str, pd.DataFrame], cfg: Config, context: dict[str, str]
+    ticker: str,
+    bars: dict[str, pd.DataFrame],
+    cfg: Config,
+    context: dict[str, str],
+    data_end: pd.Timestamp | str | None = None,
 ) -> Dataset:
+    """Build the research dataset. With ``data_end`` (the pinned holdout start for
+    research paths), every series is cut to sessions before it first, so no feature
+    or label can read a bar dated on or after the holdout start."""
+    if data_end is not None:
+        cut = pd.Timestamp(data_end)
+        bars = {t: b.loc[b.index < cut] for t, b in bars.items()}
     # Rows are exchange sessions (NYSE by default) on which the target has a bar.
     target = conform_to_sessions(bars[ticker], cfg.data.calendar, ticker)
     ctx = {alias: bars[t] for alias, t in context.items()}
     X = build_features(target, ctx, cfg.features.columns, cfg.data.max_ffill_days)
     y = make_labels(target, cfg.labels)
-
     # Drop the warm-up period (until every feature has a value once). Later gaps
     # are left as NaN and imputed with statistics fitted on training rows only.
     valid = X.notna().all(axis=1).to_numpy()

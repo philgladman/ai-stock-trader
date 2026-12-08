@@ -62,6 +62,43 @@ def cash(universe):
     return CashRate(cash_returns(rate, idx), "fixture:DTB3")
 
 
+@pytest.fixture
+def pinned_in_sample(tmp_path, monkeypatch):
+    """Pin the holdout inside the synthetic universe (2015-01-02 + 900 sessions):
+    dev ends 2017-12-29, holdout 2018-02-01 .. 2018-06-29."""
+    import yaml
+
+    import trader.prereg as prereg
+
+    raw = yaml.safe_load(prereg.PREREG_FILE.read_text())
+    raw["data"]["dev_oos_end"] = "2017-12-29"
+    raw["holdout"]["start"] = "2018-02-01"
+    raw["holdout"]["end"] = "2018-06-29"
+    p = tmp_path / "phase2.yaml"
+    p.write_text(yaml.safe_dump(raw))
+    real = prereg.load_prereg.__wrapped__
+    for mod in (
+        "trader.prereg",
+        "trader.evaluate",
+        "trader.holdout_guard",
+        "trader.trials",
+        "trader.cli",
+    ):
+        m = __import__(mod, fromlist=["load_prereg"])
+        if hasattr(m, "load_prereg"):
+            monkeypatch.setattr(m, "load_prereg", lambda path=None: real(p))
+    return prereg.load_prereg()
+
+
+@pytest.fixture(autouse=True)
+def isolated_ledgers(tmp_path, monkeypatch):
+    """Runtime trial and holdout ledgers go to a temp dir, never the repo's ledgers/."""
+    import trader.prereg as prereg
+
+    monkeypatch.setattr(prereg, "repo_root", lambda start=None: tmp_path)
+    return tmp_path / "ledgers"
+
+
 @pytest.fixture(autouse=True)
 def _isolated_mlflow(tmp_path, monkeypatch):
     """Never write MLflow runs into the repo during tests."""

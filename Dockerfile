@@ -37,8 +37,8 @@ RUN groupadd --system --gid 10001 trader \
 
 WORKDIR /app
 COPY --chown=trader:trader configs ./configs
-# Writable mount points for the bar cache, trial/holdout logs and the MLflow store.
-RUN mkdir -p data artifacts mlruns && chown trader:trader data artifacts mlruns
+# Writable mount points for the bar cache, results, trial/holdout ledgers and the MLflow store.
+RUN mkdir -p data artifacts ledgers mlruns && chown trader:trader data artifacts ledgers mlruns
 
 USER trader
 ENTRYPOINT ["trader"]
