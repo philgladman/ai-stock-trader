@@ -26,17 +26,31 @@ def build_features(
     context: dict[str, pd.DataFrame],
     columns: list[str] | None = None,
     max_ffill: int = 5,
+    same_day: dict[str, bool] | None = None,
 ) -> pd.DataFrame:
     """Return features indexed by the target's session dates (``target.index``).
 
-    ``context`` maps alias -> bars. Only the requested ``columns`` are returned
-    (all available features if None); unknown names raise a ``KeyError`` so a
-    renamed or missing source fails loudly instead of silently changing meaning.
+    ``target`` may contain sessions without a bar (``tradable`` False, NaN
+    prices, see ``session_rows``): technical features are computed on the bars
+    that exist and those sessions get NaN features (no forward fill).
+    ``context`` maps alias -> bars. ``same_day`` maps alias -> whether that
+    source's value dated t is final by the decision time on t
+    (``trader.data.availability``); a source that is not is joined one session
+    later. Missing aliases default to True. Only the requested ``columns`` are
+    returned (all available features if None); unknown names raise a
+    ``KeyError`` so a renamed or missing source fails loudly instead of silently
+    changing meaning.
     """
-    parts = [technical_features(target)]
+    idx = pd.DatetimeIndex(target.index)
+    if "tradable" in target.columns:
+        native = target.loc[target["tradable"].to_numpy(dtype=bool)]
+        parts = [technical_features(native).reindex(idx)]
+    else:
+        parts = [technical_features(target)]
     for alias, bars in context.items():
         feats = context_features(bars["close"], alias)
-        parts.append(align_to_calendar(feats, pd.DatetimeIndex(target.index), max_ffill))
+        same = True if same_day is None else same_day.get(alias, True)
+        parts.append(align_to_calendar(feats, idx, max_ffill, same_day=same))
     full = pd.concat(parts, axis=1)
     if columns is None:
         return full
