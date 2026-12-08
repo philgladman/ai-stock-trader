@@ -70,6 +70,13 @@ def test_prereg_values_are_the_locked_ones():
     assert bar["dsr_min"] == 0.95 and bar["beats_spy"] is True
     assert bar["random_portfolios"]["p_max"] == 0.05
     assert bar["gate_sample"] == "dev_oos"
+    conf = bar["holdout_confirmation"]
+    assert conf["status"] == "confirmed"
+    assert str(conf["confirmed_on"]) == "2026-12-07"
+    assert conf["scored_once"] is True
+    assert conf["require_net_return_above_cash"] is True
+    assert conf["require_above_random_median"] is True
+    assert conf["failure_stops_project"] is True
 
 
 def test_embargo_between_dev_end_and_holdout_is_21_sessions():
@@ -254,3 +261,30 @@ def test_full_dataset_without_cut_still_builds_for_shadow_logging():
     ds = make_dataset("AAA", universe, cfg, cfg.features.context)
     assert ds.X.index[-1] == universe["AAA"].index[-1]
     assert ds.bounds is None
+
+
+def test_exploratory_headline_dsr_is_all_trials_deflated(tmp_path):
+    from trader.evaluate import evaluate_config
+
+    cfg = _cfg(tmp_path)
+    universe = {"AAA": make_bars(), "SPY": make_bars(seed=1), "^VIX": make_bars(seed=2)}
+    from trader.data.rates import CashRate, cash_returns
+
+    idx = universe["AAA"].index
+    cash = CashRate(cash_returns(pd.Series(4.0, index=idx), idx), "fixture:DTB3")
+
+    (expl,), _, _ = evaluate_config(cfg, universe, cfg.features.context, cash=cash)
+    s = expl["summary"]
+    assert s["trial_class"] == "exploratory" and s["dsr_headline"] == "all_trials"
+    assert s["n_trials"] == s["n_trials_all"] >= 33
+    assert s["dsr"] == s["dsr_all_trials"]
+    assert s["dsr"] < s["dsr_phase2_only"]  # deflated by the 33 committed exploratory trials
+
+    (p2,), _, _ = evaluate_config(
+        cfg, universe, cfg.features.context, cash=cash, trial_class=PHASE2
+    )
+    s = p2["summary"]
+    assert s["trial_class"] == "phase2" and s["dsr_headline"] == "phase2_only"
+    assert s["n_trials"] == s["n_trials_phase2"] == 1
+    assert s["dsr"] == s["dsr_phase2_only"]
+    assert s["n_trials_all"] >= 34 and 0 <= s["dsr_all_trials"] <= 1

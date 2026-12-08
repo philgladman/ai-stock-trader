@@ -50,6 +50,7 @@ from trader.prereg import load_prereg, run_manifest
 from trader.tracking import RunLogger, tracked_run
 from trader.trials import (
     EXPLORATORY,
+    PHASE2,
     append_trial,
     collect_trials,
     dsr_inputs,
@@ -327,9 +328,17 @@ def trials_path(cfg: Config | None = None) -> Path:
 
 
 def apply_deflated_sharpe(cfg: Config, results: list[dict], trial_class: str = EXPLORATORY) -> int:
-    """Add the headline DSR (Phase 2 trials, N >= 1, variance floored) and
-    ``dsr_all_trials`` (every logged trial, including the retired exploratory ones).
-    Returns the headline N."""
+    """Add both DSRs and pick the headline.
+
+    * ``dsr_phase2_only``: N = Phase 2 trials (at least 1), variance floored.
+    * ``dsr_all_trials``: N = every logged trial, retired exploratory ones included.
+
+    The headline ``dsr``/``n_trials``/``sr0_annual`` is the Phase 2-only DSR only for a
+    registered Phase 2 trial (``trial_class == "phase2"``, ``trader evaluate --phase2``).
+    Every other run is exploratory and gets the all-trials-deflated DSR as its headline,
+    so an undeflated N = 1 DSR is never the headline of an exploratory run.
+    Returns the headline N.
+    """
     inputs = dsr_inputs(
         collect_trials(),
         {
@@ -338,21 +347,28 @@ def apply_deflated_sharpe(cfg: Config, results: list[dict], trial_class: str = E
         },
         trial_class,
     )
+    phase2_run = trial_class == PHASE2
     for r in results:
-        head = deflated_sharpe(r["oos_returns"], inputs["n_phase2"], inputs["var_phase2"])
+        p2 = deflated_sharpe(r["oos_returns"], inputs["n_phase2"], inputs["var_phase2"])
         all_ = deflated_sharpe(r["oos_returns"], inputs["n_all"], inputs["var_all"])
+        head = p2 if phase2_run else all_
         r["summary"].update(
             {
-                "n_trials": inputs["n_phase2"],
-                "psr": head.get("psr", float("nan")),
+                "trial_class": PHASE2 if phase2_run else EXPLORATORY,
+                "dsr_headline": "phase2_only" if phase2_run else "all_trials",
+                "n_trials": inputs["n_phase2"] if phase2_run else inputs["n_all"],
+                "psr": p2.get("psr", float("nan")),
                 "dsr": head["dsr"],
                 "sr0_annual": head.get("sr0_annual", float("nan")),
+                "n_trials_phase2": inputs["n_phase2"],
+                "dsr_phase2_only": p2["dsr"],
+                "sr0_phase2_annual": p2.get("sr0_annual", float("nan")),
                 "n_trials_all": inputs["n_all"],
                 "dsr_all_trials": all_["dsr"],
                 "sr0_all_annual": all_.get("sr0_annual", float("nan")),
             }
         )
-    return int(inputs["n_phase2"])
+    return int(inputs["n_phase2"] if phase2_run else inputs["n_all"])
 
 
 def _require_cash(cfg: Config, cash: CashRate | None) -> None:
@@ -379,7 +395,7 @@ def evaluate_config(
         for t in cfg.tickers:
             ds = research_dataset(t, bars, cfg, context)
             results.append(walk_forward(ds, cfg, bench if t != cfg.benchmark else None, cash))
-        n_trials = apply_deflated_sharpe(cfg, results)
+        n_trials = apply_deflated_sharpe(cfg, results, trial_class)
         for r in results:
             r.pop("oos_returns", None)
             run.folds(r["summary"]["ticker"], r["folds"])

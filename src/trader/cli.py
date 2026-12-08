@@ -180,7 +180,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     stats = [
         "ticker", "random_p_value", "random_percentile", "random_median_sharpe",
         "excess_vs_random", "turnover_per_year", "hit_rate", "n_trials", "psr", "dsr",
-        "sr0_annual", "n_trials_all", "dsr_all_trials", "sr0_all_annual", "folds_beating_bh", "mean_fold_excess_vs_bh",
+        "sr0_annual", "dsr_headline", "n_trials_phase2", "dsr_phase2_only", "n_trials_all", "dsr_all_trials", "folds_beating_bh", "mean_fold_excess_vs_bh",
     ]  # fmt: skip
     for cols in (main, stats):
         cols = [c for c in cols if c in summary]
@@ -201,10 +201,20 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     )
     n_trials = int(summary["n_trials"].iloc[0])
     n_all = int(summary["n_trials_all"].iloc[0])
+    mode = str(summary["dsr_headline"].iloc[0]) if "dsr_headline" in summary else "all_trials"
+    if mode == "phase2_only":
+        dsr_note = (
+            f"Registered Phase 2 trial: headline DSR counts {n_trials} Phase 2 trial(s); "
+            f"dsr_all_trials counts all {n_all} logged trials."
+        )
+    else:
+        dsr_note = (
+            f"Exploratory run: headline DSR is dsr_all_trials, deflated by all {n_all} logged "
+            "trials including the retired exploratory ones; dsr_phase2_only is secondary "
+            f"({int(summary['n_trials_phase2'].iloc[0])} Phase 2 trial(s))."
+        )
     print(f"\ntrial #{trial_no} logged to {trials_path()} (experiment {cfg.experiment_hash()}, "
-          f"data snapshot {snapshot}). Headline DSR counts {n_trials} Phase 2 trial(s); "
-          f"dsr_all_trials counts all {n_all} logged trials, including the retired "
-          "exploratory ones.")  # fmt: skip
+          f"data snapshot {snapshot}). {dsr_note}")  # fmt: skip
     if run.active:
         print(f"MLflow run {run.run_id} ({resolve_uri(cfg)})")
     if args.json:

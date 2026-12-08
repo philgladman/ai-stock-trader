@@ -61,14 +61,19 @@ COMMITTED = 14
 def test_trial_count_counts_distinct_configs(universe, cfg, cash):
     res1, _, _ = evaluate_config(cfg, universe, CONTEXT, cash=cash)
     res2, _, _ = evaluate_config(cfg, universe, CONTEXT, cash=cash)  # same config: not a new trial
-    assert res1[0]["summary"]["n_trials"] == res2[0]["summary"]["n_trials"] == 1
+    assert (
+        res1[0]["summary"]["n_trials"] == res2[0]["summary"]["n_trials"] == 33 + 1
+    )  # exploratory: all trials
     cfg.model.name = "logreg"
     res3, trial_no, _ = evaluate_config(cfg, universe, CONTEXT, cash=cash)
     assert trial_no == COMMITTED + 3
-    # Headline DSR counts Phase 2 trials only (none yet, so N = 1) ...
-    assert res3[0]["summary"]["n_trials"] == 1
-    # ... and the all-trials DSR counts the committed exploratory trials plus these.
-    assert res3[0]["summary"]["n_trials_all"] == 33 + 2
+    s3 = res3[0]["summary"]
+    # Exploratory run: the headline DSR is the all-trials-deflated one ...
+    assert res1[0]["summary"]["dsr_headline"] == s3["dsr_headline"] == "all_trials"
+    assert s3["n_trials"] == s3["n_trials_all"] == 33 + 2
+    assert s3["dsr"] == s3["dsr_all_trials"]
+    # ... and the Phase 2-only DSR (none yet, so N = 1) is a labelled secondary.
+    assert s3["n_trials_phase2"] == 1
     assert 0 <= res3[0]["summary"]["dsr"] <= 1
 
 

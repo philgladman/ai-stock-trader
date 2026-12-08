@@ -18,11 +18,14 @@ Trial classes:
 * ``exploratory``: everything else, i.e. the single-ticker research so far,
   including accidental trial #13 and the clean run #14.
 
-The headline DSR counts Phase 2 trials only, with N at least 1 and the
-cross-trial Sharpe variance floored at the pre-registered value (annualised SD
-0.36). A second DSR, ``dsr_all_trials``, counts every class. The two are never
-pooled into one Sharpe variance: old stitched, vs-zero Sharpes are a different
-statistic from ledger Sharpes vs cash.
+Two DSRs are computed. ``dsr_phase2_only`` counts Phase 2 trials only, with N at
+least 1 and the cross-trial Sharpe variance floored at the pre-registered value
+(annualised SD 0.36). ``dsr_all_trials`` counts every class, including retired ones.
+
+The headline ``dsr`` is ``dsr_phase2_only`` only for a registered Phase 2 trial
+(``trial_class == "phase2"``). Every other run is exploratory, and its headline is
+the all-trials-deflated ``dsr_all_trials``, so an undeflated N = 1 DSR is never
+the headline of an exploratory run.
 """
 
 from __future__ import annotations
