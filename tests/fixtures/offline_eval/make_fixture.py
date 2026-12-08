@@ -4,7 +4,10 @@
 
 Writes a small Parquet bar cache (AAA, SPY, ^VIX on NYSE sessions, 2020-06-01 to
 2025-12-31) and a constant 4% DTB3 cash series under ``raw/``, in the same format
-``trader download`` writes. Prices are random walks with a fixed seed: no real
+``trader download`` writes: adjusted OHLC plus raw OHLC, dividends and splits.
+AAA pays a quarterly dividend and splits 2-for-1 on 2023-06-01; SPY pays a
+quarterly dividend; ^VIX has neither. The adjusted columns are rebuilt from the
+raw ones the way Yahoo adjusts them, so execution runs on raw prices. Prices are random walks with a fixed seed: no real
 market data and no network. The data runs past the pinned holdout start
 (2025-12-04) on purpose, so the run also checks that ``trader evaluate`` cuts it.
 CI runs ``trader evaluate`` on it in the test suite and inside the Docker image.
@@ -18,6 +21,7 @@ import numpy as np
 import pandas as pd
 
 from trader.data.calendar import sessions
+from trader.data.prices import adjusted_from_raw
 from trader.data.rates import fred_cache_path, write_rate
 from trader.data.store import cache_path, write_bars
 
@@ -40,12 +44,39 @@ def bars(idx: pd.DatetimeIndex, seed: int, drift: float, vol: float, base: float
     return df
 
 
+def with_actions(
+    raw: pd.DataFrame, dividend_yield: float, split_on: str | None = None, ratio: float = 2.0
+) -> pd.DataFrame:
+    """Adjusted + raw columns for raw bars with quarterly dividends and an optional split."""
+    raw = raw.copy()
+    split = pd.Series(1.0, index=raw.index)
+    if split_on is not None:
+        when = pd.Timestamp(split_on)
+        raw.loc[raw.index >= when, ["open", "high", "low", "close"]] /= ratio
+        split.loc[when] = ratio
+    dividend = pd.Series(0.0, index=raw.index)
+    if dividend_yield:
+        months = raw.index.to_period("M")
+        first_of_month = ~months.duplicated()
+        quarterly = first_of_month & raw.index.month.isin([2, 5, 8, 11])
+        prev_close = raw["close"].shift(1)
+        dividend[quarterly] = (prev_close[quarterly] * dividend_yield).round(4)
+        dividend.iloc[0] = 0.0
+    out = raw.rename(columns={c: f"raw_{c}" for c in ["open", "high", "low", "close"]})
+    out["dividend"], out["split"] = dividend, split
+    adj = adjusted_from_raw(out)
+    for c in ["open", "high", "low", "close"]:
+        out[c] = adj[c]
+    cols = ["open", "high", "low", "close", "volume"]
+    return out[cols + [c for c in out.columns if c not in cols]]
+
+
 def main() -> None:
     idx = sessions(START, END, "XNYS")
     series = {
-        "AAA": bars(idx, 0, 0.0004, 0.018, 100.0),
-        "SPY": bars(idx, 1, 0.0003, 0.011, 300.0),
-        "^VIX": bars(idx, 2, 0.0, 0.05, 20.0),
+        "AAA": with_actions(bars(idx, 0, 0.0004, 0.018, 100.0), 0.004, "2023-06-01"),
+        "SPY": with_actions(bars(idx, 1, 0.0003, 0.011, 300.0), 0.0035),
+        "^VIX": with_actions(bars(idx, 2, 0.0, 0.05, 20.0), 0.0),
     }
     for ticker, df in series.items():
         write_bars(cache_path(ROOT, "yahoo", ticker), df, ticker, "fixture")
