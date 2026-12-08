@@ -77,14 +77,17 @@ def pinned_in_sample(tmp_path, monkeypatch):
     p = tmp_path / "phase2.yaml"
     p.write_text(yaml.safe_dump(raw))
     real = prereg.load_prereg.__wrapped__
-    for mod in (
+    mods = [
         "trader.prereg",
         "trader.evaluate",
         "trader.holdout_guard",
         "trader.trials",
         "trader.cli",
-    ):
-        m = __import__(mod, fromlist=["load_prereg"])
+    ]
+    # Import every module first: a module imported while trader.prereg is already
+    # patched would bind the patched function and keep it after the test.
+    loaded = [__import__(mod, fromlist=["load_prereg"]) for mod in mods]
+    for m in loaded:
         if hasattr(m, "load_prereg"):
             monkeypatch.setattr(m, "load_prereg", lambda path=None: real(p))
     return prereg.load_prereg()
