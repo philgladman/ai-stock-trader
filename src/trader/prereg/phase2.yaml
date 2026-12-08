@@ -17,7 +17,9 @@ pass_bar:                       # locked by the repo owner
     turnover_matched: true
   gate_sample: dev_oos          # tests run on dev OOS; holdout is a one-shot confirmation
   holdout_confirmation:
-    status: proposed            # exact rule awaits the repo owner's confirmation
+    status: confirmed           # confirmed by the repo owner on 2026-12-07, as written
+    confirmed_on: 2026-12-07
+    scored_once: true
     require_net_return_above_cash: true
     require_above_random_median: true
     failure_stops_project: true
