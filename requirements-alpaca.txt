@@ -1606,8 +1606,9 @@ sqlparse==0.6.1 \
     --hash=sha256:3be5a72d04c873d690d7c6dedd33d6fae2ef82759881ceec02fc2efd0cba564f \
     --hash=sha256:ca722573f848ff2d30e40ea30f53a104b7dea7635ea9285891263eb2c58fb6e7
     # via mlflow-skinny
-sseclient-py==1.9.0 \
-    --hash=sha256:340062b1587fc2880892811e2ab5b176d98ef3eee98b3672ff3a3ba1e8ed0f6f
+sseclient-py==2.1.0 \
+    --hash=sha256:32a76b209f9fde6a7f01d5e993a5a3db8cc0fe22b700b9246898d6e3af9d159e \
+    --hash=sha256:aa133479a27ab6f83054674acd716a0e822c612a7764c5c89360fbbcf0297447
     # via alpaca-py
 starlette==1.10.0 \
     --hash=sha256:478c0ab3b4ced6e82719849c118fa406f0278a3499c1a898cd15cd31bdc38ce4 \
