@@ -9,16 +9,23 @@ Timing rules (the core of "no look-ahead" in execution):
   exactly the holding period the label measures.
 * At the end of the window any open position is valued and sold at the last
   close, net of costs, so results include the cost of exiting.
+* Rows are sessions: an entry due on a session without a bar is skipped and an
+  exit is carried to the next bar (``trader.backtest.ledger``).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-import numpy as np
 import pandas as pd
 
 from trader.backtest.costs import Costs
+from trader.backtest.ledger import (
+    buy_and_hold_plan,
+    plan_from_signals,
+    run_ledger,
+    tradable_mask,
+)
 
 
 @dataclass
@@ -41,83 +48,26 @@ def run_backtest(
     initial_cash: float = 10_000.0,
     position_fraction: float = 1.0,
 ) -> BacktestResult:
+    """Simulate ``signals`` on ``bars`` alone (no cash rate): a one-window ledger.
+
+    Uses the same plan and fills as :mod:`trader.backtest.ledger`, including the
+    missing-session policy and raw-price execution when ``bars`` carries raw
+    prices, so per-window diagnostics and the continuous ledger cannot disagree.
+    """
     if not signals.index.equals(bars.index):
         raise ValueError("signals and bars must share the same index")
-    opens = bars["open"].to_numpy(dtype=float)
-    closes = bars["close"].to_numpy(dtype=float)
-    sig = signals.fillna(0).to_numpy()
-    n = len(bars)
-
-    cash, shares = float(initial_cash), 0.0
-    entry_i, entry_cost = -1, 0.0
-    pending: str | None = None
-    equity = np.empty(n)
-    exposed = np.zeros(n, dtype=bool)
-    trades: list[dict] = []
-
-    def _sell(i: int, raw_price: float, reason: str) -> None:
-        nonlocal cash, shares
-        px = costs.sell_price(raw_price)
-        proceeds = shares * px - costs.commission(shares * px)
-        trades.append(
-            {
-                "entry_date": bars.index[entry_i],
-                "exit_date": bars.index[i],
-                "return": proceeds / entry_cost - 1,
-                "bars_held": i - entry_i,
-                "exit_reason": reason,
-            }
-        )
-        cash += proceeds
-        shares = 0.0
-
-    for i in range(n):
-        # 1) fill orders decided at the previous close, at this bar's open
-        if pending == "buy" and shares == 0:
-            px = costs.buy_price(opens[i])
-            budget = cash * position_fraction
-            qty = budget / (px * (1 + costs.commission_bps / 1e4))
-            fee = costs.commission(qty * px)
-            cash -= qty * px + fee
-            shares, entry_i, entry_cost = qty, i, qty * px + fee
-        elif pending in ("time", "signal") and shares > 0:
-            _sell(i, opens[i], pending)
-        pending = None
-
-        # 2) mark to market at the close
-        equity[i] = cash + shares * closes[i]
-        exposed[i] = shares > 0
-
-        # 3) decide at the close (order fills next open)
-        if i == n - 1:
-            break
-        if shares > 0:
-            held_at_next_open = i + 1 - entry_i
-            if exit_rule in ("time", "time_or_signal") and held_at_next_open >= horizon:
-                pending = "time"
-            elif exit_rule in ("signal", "time_or_signal") and sig[i] == -1:
-                pending = "signal"
-        elif sig[i] == 1:
-            pending = "buy"
-
-    if shares > 0:
-        _sell(n - 1, closes[-1], "end_of_window")
-        equity[-1] = cash
-
-    return BacktestResult(
-        equity=pd.Series(equity, index=bars.index, name="equity"),
-        exposure=pd.Series(exposed, index=bars.index, name="exposure"),
-        trades=pd.DataFrame(trades),
+    plan = plan_from_signals(signals, horizon, exit_rule, tradable_mask(bars))
+    res = run_ledger(
+        bars, plan, costs, initial_cash=initial_cash, position_fraction=position_fraction
     )
+    return BacktestResult(equity=res.equity, exposure=res.exposure, trades=res.trades)
 
 
 def buy_and_hold(
     bars: pd.DataFrame, costs: Costs, initial_cash: float = 10_000.0
 ) -> BacktestResult:
     """Benchmark with the same timing as the strategy: decide at the first close,
-    buy at the next open, sell at the last close, paying the same costs."""
-    sig = pd.Series(0.0, index=bars.index)
-    sig.iloc[0] = 1
-    return run_backtest(
-        sig, bars, horizon=len(bars) + 1, costs=costs, exit_rule="time", initial_cash=initial_cash
-    )
+    buy at the next open with a bar, sell at the last close, paying the same costs."""
+    plan = buy_and_hold_plan(len(bars), tradable_mask(bars))
+    res = run_ledger(bars, plan, costs, initial_cash=initial_cash)
+    return BacktestResult(equity=res.equity, exposure=res.exposure, trades=res.trades)

@@ -18,6 +18,9 @@ Flagged (kept, counted in the quality report):
 * ``stale_volume``: the same non-zero volume repeated ``STALE_VOLUME_RUN`` or more
   sessions in a row (a feed repeating its last value).
 * ``non_positive_rate``: zero or negative values on a rate series.
+* ``raw_adjusted_mismatch``: the stored adjusted close differs by more than
+  ``RAW_ADJ_TOLERANCE`` from the one rebuilt from raw prices, dividends and
+  splits (``trader.data.prices.adjusted_from_raw``).
 """
 
 from __future__ import annotations
@@ -28,12 +31,16 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from trader.data.prices import adjusted_from_raw, has_raw
+
 PRICE_COLUMNS = ["open", "high", "low", "close"]
 # Yahoo yield indices (13-week, 5-, 10-, 30-year): values are rates, not prices.
 RATE_TICKERS = frozenset({"^IRX", "^FVX", "^TNX", "^TYX"})
 JUMP_LIMIT = 0.5
 STALE_VOLUME_RUN = 5
 OHLC_TOLERANCE = 1e-6
+# Stored adjusted closes vs the ones rebuilt from raw prices, dividends and splits.
+RAW_ADJ_TOLERANCE = 1e-3
 CLOSE_GRACE = pd.Timedelta(minutes=30)
 MAX_LISTED_DATES = 20
 
@@ -110,6 +117,11 @@ def flag_bars(bars: pd.DataFrame, ticker: str = "?") -> dict[str, list[str]]:
         jump = ret.abs() > JUMP_LIMIT
         if jump.any():
             flags["jump"] = _dates(bars.index[jump.to_numpy()])
+    if has_raw(bars) and len(bars) > 1:
+        rebuilt = adjusted_from_raw(bars)["close"]
+        gap = (bars["close"] / rebuilt - 1).abs() > RAW_ADJ_TOLERANCE
+        if gap.any():
+            flags["raw_adjusted_mismatch"] = _dates(bars.index[gap.to_numpy()])
     vol = bars["volume"]
     if (vol > 0).any():
         run_id = (vol != vol.shift(1)).cumsum()

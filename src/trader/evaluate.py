@@ -23,6 +23,7 @@ from trader.backtest.ledger import (
     plan_from_signals,
     random_portfolio_test,
     run_ledger,
+    tradable_mask,
 )
 from trader.backtest.metrics import (
     TRADING_DAYS,
@@ -45,7 +46,7 @@ from trader.data.store import bars_hash
 from trader.dataset import Dataset, make_dataset
 from trader.holdout_guard import claim_holdout, record_result
 from trader.holdout_guard import scored as holdout_scored
-from trader.labels import BUY
+from trader.labels import BUY, HOLD
 from trader.models import make_model
 from trader.prereg import code_hash, load_prereg, run_manifest
 from trader.redact import redact
@@ -82,6 +83,8 @@ def _fit_predict(
     model = make_model(cfg.model.name, cfg.model.params, cfg.model.random_state)
     model.fit(ds.X.iloc[train], ds.y.iloc[train].astype(int))
     pred = pd.Series(model.predict(ds.X.iloc[test]).astype(float), index=ds.X.index[test])
+    # No bar on the decision session: no decision (eligibility needs a bar that day).
+    pred[~ds.tradable[test]] = float(HOLD)
     return model, pred
 
 
@@ -163,10 +166,15 @@ def continuous_report(
     costs = _costs(cfg)
     n = len(bars)
     rf = _cash_for(cash, bars.index)
-    plan = plan_from_signals(signals.reindex(bars.index), cfg.labels.horizon, bt.exit_rule)
+    trad = tradable_mask(bars)
+    events: list[dict] = []
+    plan = plan_from_signals(
+        signals.reindex(bars.index), cfg.labels.horizon, bt.exit_rule, trad, events
+    )
     kw: dict[str, Any] = {"initial_cash": bt.initial_cash}
     strat = run_ledger(bars, plan, costs, rf, position_fraction=bt.position_fraction, **kw)
-    bh = run_ledger(bars, buy_and_hold_plan(n), costs, rf, **kw)
+    strat.events = events
+    bh = run_ledger(bars, buy_and_hold_plan(n, trad), costs, rf, **kw)
     cash_only = run_ledger(bars, [], costs, rf, **kw)
 
     def _block(prefix: str, res: LedgerResult) -> dict[str, float]:
@@ -182,6 +190,12 @@ def continuous_report(
         "oos_start": str(bars.index[0].date()),
         "oos_end": str(bars.index[-1].date()),
         "oos_sessions": n,
+        "oos_sessions_without_bar": int((~trad).sum()),
+        "missing_session_policy": "skip entry / carry exit to next open",
+        "entries_skipped": sum(e["event"] == "entry_skipped" for e in events),
+        "exits_carried": sum(e["event"] == "exit_carried" for e in events),
+        "execution_prices": strat.basis,
+        "dividends_received": strat.dividends_received,
         **_block("oos_strat", strat),
         **_block("oos_bh", bh),
         "oos_cash_total_return": cash_only.total_return,
@@ -281,7 +295,12 @@ def walk_forward(
         "folds_beating_bh": int((df["excess_vs_bh"] > 0).sum()),
         "mean_fold_excess_vs_bh": float(df["excess_vs_bh"].mean()),
     }
-    return {"summary": summary, "folds": folds, "oos_returns": strat.excess_returns}
+    return {
+        "summary": summary,
+        "folds": folds,
+        "oos_returns": strat.excess_returns,
+        "session_events": strat.events,
+    }
 
 
 def _holdout_label(ds: Dataset, plan: Any) -> str:

@@ -53,20 +53,45 @@ def conform_to_sessions(bars: pd.DataFrame, code: str = "XNYS", ticker: str = "?
     return bars.loc[bars.index.isin(cal_idx)]
 
 
+def session_rows(bars: pd.DataFrame, code: str = "XNYS", ticker: str = "?") -> pd.DataFrame:
+    """One row per exchange session from the first to the last bar, with ``tradable``.
+
+    Bars on non-session dates are dropped (as in :func:`conform_to_sessions`).
+    A session with no bar is *kept* as a row of NaN prices with
+    ``tradable=False``: nothing is forward-filled, and the horizon, holding
+    periods and the skip/defer policy all count sessions, not bars (audit R3).
+    """
+    conformed = conform_to_sessions(bars, code, ticker)
+    if conformed.empty:
+        out = conformed.copy()
+        out["tradable"] = pd.Series(dtype=bool)
+        return out
+    cal_idx = sessions(conformed.index[0], conformed.index[-1], code)
+    out = conformed.reindex(cal_idx)
+    out.index.name = "date"
+    out["tradable"] = out[["open", "close"]].notna().all(axis=1)
+    for d in out.index[~out["tradable"].to_numpy()]:
+        log.info("%s: session %s has no bar: row kept, not tradable", ticker, d.date())
+    return out
+
+
 def align_to_calendar[FrameT: (pd.DataFrame, pd.Series)](
-    frame: FrameT, calendar: pd.DatetimeIndex, max_ffill: int = 5
+    frame: FrameT, calendar: pd.DatetimeIndex, max_ffill: int = 5, same_day: bool = True
 ) -> FrameT:
     """As-of join of ``frame`` onto ``calendar`` using only past observations.
 
     For each calendar date ``c`` take the row of ``frame`` with the latest date
-    ``<= c`` (never a later one). If that observation is more than ``max_ffill``
-    calendar sessions old, the value is NaN. Compute features on each asset's
-    *native* calendar first, then align with this function.
+    ``<= c`` (never a later one); with ``same_day=False`` (the source is not
+    final by the decision time, see ``trader.data.availability``) the latest
+    date ``< c``. If that observation is more than ``max_ffill`` calendar
+    sessions old, the value is NaN. Compute features on each asset's *native*
+    calendar first, then align with this function.
     """
     frame = frame.sort_index()
     native = pd.DatetimeIndex(frame.index)
     cal = pd.DatetimeIndex(calendar)
-    pos = native.searchsorted(cal, side="right") - 1  # last native row dated <= c
+    # last native row dated <= c (or < c when the same-day value is not yet final)
+    pos = native.searchsorted(cal, side="right" if same_day else "left") - 1
     has_obs = pos >= 0
     safe_pos = np.where(has_obs, pos, 0)
     obs_dates = native[safe_pos]

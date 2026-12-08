@@ -38,7 +38,7 @@ pre-commit install            # optional: hygiene, gitleaks (staged changes), ru
 
 ## Package and CLI
 
-Layout is `src/trader/`: `data/` (`store.py`, `calendar.py`, sources), `features/`, `labels.py`, `cv.py`, `models.py`, `dataset.py`, `backtest/`, `evaluate.py`, `tracking.py`, `alpaca_auth.py`, `cli.py`, `config.py`. Typed config lives in `configs/*.yaml`.
+Layout is `src/trader/`: `data/` (`store.py`, `snapshots.py`, `quality.py`, `calendar.py`, `availability.py`, `prices.py`, sources), `features/`, `labels.py`, `cv.py`, `models.py`, `dataset.py`, `backtest/`, `evaluate.py`, `tracking.py`, `alpaca_auth.py`, `cli.py`, `config.py`. Typed config lives in `configs/*.yaml`.
 
 Install (Python 3.12+). Three hash-pinned locks, all generated from `pyproject.toml` with the `uv pip compile` commands in the README; regenerate all three together after changing dependencies:
 
@@ -60,10 +60,14 @@ python -m pip install --no-deps -e .          # runtime only: -r requirements.tx
 - Snapshots: every cached version is kept as a content-addressed object under `data/snapshots/objects/`, and every run that computes a data snapshot writes its manifest under `data/snapshots/manifests/` (`trader.data.snapshots`). Never overwrite or delete an object or a manifest. The snapshot id must stay `snapshot_hash` over the frames used, because trial and prediction ledgers already record it. `data.snapshot_dir`, like `data.cache_dir`, is a storage path and stays out of the experiment hash.
 - Model ids: models are saved under `artifacts/models/<ticker>/<model_id>`, where `model_id` covers the experiment hash, the code hash and every input series' content hash (context included). Do not key saved models on the experiment hash alone.
 - Bar quality: `trader.data.quality.clean_bars` runs on every download and read. It drops non-positive prices (not on rate series such as `^IRX`), weekend bars and bars after the last closed session, and flags OHLC inconsistencies, jumps above 50% and stale volume. Do not bypass it. If a quality change alters existing exploratory numbers, say so plainly; do not rewrite trial logs.
-- Calendar: the traded ticker is conformed to NYSE sessions (`exchange_calendars`, `XNYS`); context series are joined as of each session with `align_to_calendar`. Never back-fill.
+- Calendar: every NYSE session (`exchange_calendars`, `XNYS`) between the target's first and last bar is a row (`trader.data.calendar.session_rows`); a session without a bar has NaN prices and `tradable = False`. Never back-fill or forward-fill a traded name's prices, and never drop a missing session: horizons and holds count sessions. Context series are joined as of each session with `align_to_calendar`.
+- Missing sessions follow the locked policy in `phase2.yaml` (`missing_sessions`): no decision without a bar; skip an entry due on a session without a bar (single-ticker runs have no next-ranked replacement); carry an exit to the next open with a bar; log every event. Do not invent another policy.
+- Availability: a context value dated t may feed the 4:30 PM ET decision on t only if its source is final by then (`trader.data.availability`); otherwise it is used from t+1. Add new sources to that table with their real publication time; unknown sources are treated as late.
+- Prices: features and labels use adjusted prices; execution (`run_ledger`) uses raw prices with dividends and splits when the bars carry them (`trader.data.prices`). Keep both in the cache; do not execute on adjusted prices when raw ones exist.
+- Alpaca's free feed is IEX only; research stays on Yahoo. Alpaca bars are cached under `alpaca_iex/`, and a series from it needs its own context alias if it ever feeds a model.
 - Tracking: evaluate, holdout and train log MLflow runs (default `sqlite:///mlruns/mlflow.db`; override with `tracking.uri` or `MLFLOW_TRACKING_URI`; `--no-tracking` to skip). Keep `tracking` out of the experiment hash.
 - Secrets: never print, log or write a credential. `tracking.uri` may embed one, so it is hidden from `repr` and every dump goes through `trader.redact` (`Config.safe_dump()` for configs, `display_uri()` for the URI, `redact()` for records). Credential objects keep secrets out of `repr`. New code that writes or prints config or records must use these, and `tests/test_secrets.py` must keep passing.
-- Docker: `Dockerfile` (python:3.13-slim by digest, hash-locked deps, non-root, entrypoint `trader`). Never bake secrets into the image; pass them with `--env-file`. The default image installs `requirements.txt`; `--build-arg REQUIREMENTS=requirements-alpaca.txt` adds the Alpaca SDK. Bump the base digest deliberately (Dependabot proposes it).
+- Docker: `Dockerfile` (python:3.15-slim by digest, hash-locked deps, non-root, entrypoint `trader`). Never bake secrets into the image; pass them with `--env-file`. The default image installs `requirements.txt`; `--build-arg REQUIREMENTS=requirements-alpaca.txt` adds the Alpaca SDK. Bump the base digest deliberately (Dependabot proposes it).
 
 ## Features and evaluation
 
