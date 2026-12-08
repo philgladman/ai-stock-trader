@@ -1,0 +1,118 @@
+# Phase 2 pre-registration (audit Page, "Pre-registration values", locked 2026-12-07).
+# Ships inside the package so the Docker image enforces the same holdout.
+# Changing any value after this PR merges is a new pre-registration and a new trial.
+schema_version: 1
+status: locked
+locked_on: 2026-12-07
+family: phase2_panel_v1
+
+pass_bar:                       # locked by the repo owner
+  dsr_min: 0.95                 # after costs, excess of cash
+  beats_spy: true               # net total return vs SPY buy and hold
+  random_portfolios:
+    n: 1000
+    p_max: 0.05
+    seed: 20261207
+    statistic: net_sharpe_vs_cash
+    turnover_matched: true
+  gate_sample: dev_oos          # tests run on dev OOS; holdout is a one-shot confirmation
+  holdout_confirmation:
+    status: proposed            # exact rule awaits the repo owner's confirmation
+    require_net_return_above_cash: true
+    require_above_random_median: true
+    failure_stops_project: true
+
+data:
+  universe: sp500_point_in_time
+  prices: yahoo                 # adjusted for features, raw for execution
+  window: [2011-12-05, 2026-12-04]
+  first_oos_decision: 2015-01-02
+  dev_oos_end: 2025-11-03       # 22 sessions before the holdout: 21 embargo + 1 boundary
+  embargo_sessions: 21
+
+holdout:
+  start: 2025-12-04             # fixed dates, not "the last 252 cached rows"
+  end: 2026-12-04
+  scored_once: true
+  # Research paths (evaluate, features, train) never read bars or cash rates dated
+  # on or after `start`. The only exception is `trader holdout`, once.
+
+candidate:
+  model: hist_gradient_boosting_regressor   # repo defaults, no tuning
+  features: DEFAULT_FEATURES                 # 18; 14 stock-level ranked per date, 4 market-level raw
+  refit: annual_expanding
+  config_hash: TBD_AT_LOCK      # the panel config does not exist yet (PR 10)
+  code_hash: TBD_AT_LOCK
+
+label:
+  horizon_sessions: 20          # kept by reasoning (matches the 20-session rebalance), not searched
+  target: cross_sectional_rank_uniform       # of 20-session open-to-open return (same order as vs SPY)
+  fill: next_open
+
+portfolio:
+  top_k: 50
+  weighting: equal
+  weight_at_entry: 0.02
+  weight_alert: 0.05            # logged, never expected to bind
+  rebalance_every_sessions: 20  # anchored to first_oos_decision
+  long_only: true
+  leverage: 1.0
+  intra_period_trades: false
+  buy_hold_buffer: none
+  sector_caps: none             # no free point-in-time sectors
+
+eligibility:
+  point_in_time_member: true
+  min_history_sessions: 252
+  min_price_usd: 5.0
+  min_median_dollar_volume_60d_usd: 10000000
+  bar_on_decision_date: true
+
+missing_sessions:
+  policy: skip
+  entry: replace_with_next_ranked_eligible
+  exit: carry_to_next_available_open
+  forward_fill: false
+  log_every_event: true
+  no_price_history: ineligible_and_reported
+  delisting_stress_haircut: 0.30            # report only
+
+costs:
+  commission_bps_per_side: 5
+  slippage_bps_per_side: 5
+  stress_bps_per_side: 20       # report only
+
+cash:
+  series: FRED_DTB3
+  lag_sessions: 1
+  convert: bond_equivalent_yield
+  accrual: calendar_days_over_365
+  crosscheck: yahoo_IRX
+  crosscheck_tolerance_bps: 10
+
+trials:
+  ledger: src/trader/prereg/trial_ledger.jsonl   # fixed; artifacts_dir cannot move it
+  count: distinct_config_plus_code_hash_in_phase2_after_lock
+  target_n: 1
+  var_sr_floor_annual_sd: 0.36  # from the real 21-trial ledger
+  retired_exploratory: 21       # single-ticker (config, ticker) trials from trial #1-#12
+  ledger_exploratory: 12        # single-ticker trials #13 (accidental) and #14 (clean), continuous
+                                # ledger vs cash. Also exploratory; counted in the "all" DSR.
+
+report_only:
+  benchmarks: [SPY, RSP]
+  factor_alpha: {factors: [ff5, momentum], errors: newey_west}
+  rank_ic_per_rebalance: true
+  sector_weights: true
+  turnover: true
+  start_phase_sweep: 20
+  by_year: true
+
+shadow_coverage:
+  ollama: all_point_in_time_sp500_members
+  scout_panel:
+    size: 33
+    rule: per_sector_largest_median_lower_quartile_by_market_cap
+    sectors: GICS_11
+    snapshot_date: TBD_AT_PR6_START
+    file: shadow/scout_panel.csv           # frozen, never refreshed
