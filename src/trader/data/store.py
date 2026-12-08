@@ -37,6 +37,7 @@ import pyarrow.parquet as pq
 
 from trader import __version__
 from trader.config import DataConfig
+from trader.data.prices import RAW_COLUMNS, has_raw
 from trader.data.quality import QualityReport, clean_bars, last_closed_session
 from trader.data.snapshots import bars_hash, snapshot_hash, store_object
 
@@ -111,7 +112,8 @@ def validate_bars(bars: pd.DataFrame, ticker: str = "?") -> pd.DataFrame:
     missing = [c for c in BAR_COLUMNS if c not in bars.columns]
     if missing:
         raise ValueError(f"{ticker}: bars missing columns {missing}")
-    out = bars[BAR_COLUMNS].astype("float64").copy()
+    cols = BAR_COLUMNS + (RAW_COLUMNS if has_raw(bars) else [])
+    out = bars[cols].astype("float64").copy()
     idx = pd.DatetimeIndex(out.index)
     if idx.tz is not None:
         idx = idx.tz_convert("America/New_York").tz_localize(None)
@@ -122,9 +124,15 @@ def validate_bars(bars: pd.DataFrame, ticker: str = "?") -> pd.DataFrame:
     return out
 
 
+# Cache directory per source. Alpaca's free feed is IEX only (a small share of
+# consolidated volume, history from 2016), so its bars live under their own
+# alias and can never be mistaken for the Yahoo bars research uses (audit L7).
+SOURCE_DIRS = {"yahoo": "yahoo", "alpaca": "alpaca_iex"}
+
+
 def cache_path(cache_dir: Path, source: str, ticker: str) -> Path:
     safe = "".join(ch if ch.isalnum() else "_" for ch in ticker.upper())
-    return Path(cache_dir) / source / INTERVAL / f"{safe}.parquet"
+    return Path(cache_dir) / SOURCE_DIRS.get(source, source) / INTERVAL / f"{safe}.parquet"
 
 
 def _iso(d: date | pd.Timestamp | None) -> str | None:
@@ -160,6 +168,7 @@ def write_bars(
         "first_date": _iso(bars.index[0]) if len(bars) else None,
         "last_date": _iso(bars.index[-1]) if len(bars) else None,
         "content_hash": bars_hash(bars),
+        "raw_prices": has_raw(bars),
         "quality": quality.to_dict() if quality is not None else None,
         "trader_version": __version__,
     }
@@ -376,6 +385,15 @@ def load_bars_report(
         if refresh:
             full.append(t)
             continue
+        if cfg.source == "yahoo" and "raw_prices" not in bf.meta:
+            # written before raw prices and corporate actions were stored
+            if not offline:
+                full.append(t)
+                continue
+            report.warnings.append(
+                f"{t}: cache has no raw prices (written by an older version); "
+                "execution falls back to adjusted prices until `trader download`"
+            )
         start_ok = _covers_start(bf.meta, bars, start)
         end_ok = len(bars) > 0 and bars.index[-1] >= target
         if start_ok and end_ok:
