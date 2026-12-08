@@ -3,7 +3,8 @@
 #   trader evaluate -c tests/fixtures/offline_eval/config.yaml --offline
 tickers: [AAA]
 benchmark: SPY
-data: {cache_dir: tests/fixtures/offline_eval/raw}
+# start pins the requested range to the fixture's span (the cache is range-checked).
+data: {cache_dir: tests/fixtures/offline_eval/raw, start: 2020-06-01}
 labels: {horizon: 20, buy_threshold: 0.01, sell_threshold: -0.005}
 cv: {n_splits: 3, min_train_fraction: 0.6}
 backtest: {n_random: 50}

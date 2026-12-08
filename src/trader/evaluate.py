@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import subprocess
@@ -46,7 +47,7 @@ from trader.holdout_guard import claim_holdout, record_result
 from trader.holdout_guard import scored as holdout_scored
 from trader.labels import BUY
 from trader.models import make_model
-from trader.prereg import load_prereg, run_manifest
+from trader.prereg import code_hash, load_prereg, run_manifest
 from trader.redact import redact
 from trader.tracking import RunLogger, tracked_run
 from trader.trials import (
@@ -484,8 +485,27 @@ def score_holdout(
     return record
 
 
+def model_id(ds: Dataset, cfg: Config, code: str | None = None) -> str:
+    """Identity of a trained model: config + code + every input series.
+
+    The experiment hash alone is not enough: the same config refit after a data
+    refresh, or on a different context series, is a different model.
+    """
+    payload = {
+        "experiment": cfg.experiment_hash(),
+        "code": code if code is not None else code_hash(),
+        "inputs": ds.input_hashes,
+    }
+    blob = json.dumps(payload, sort_keys=True).encode()
+    return hashlib.sha256(blob).hexdigest()[:12]
+
+
 def train_and_save(ds: Dataset, cfg: Config, include_holdout: bool = False) -> Path:
     """Fit on purged development rows (or all labelled rows) and save model + card.
+
+    The model is saved under ``models/<ticker>/<model_id>`` where the id covers
+    the config, the code and the content of every input series (context included),
+    so a refit on refreshed data never overwrites an older model.
 
     ``include_holdout`` is refused unless the pinned holdout has been scored
     (audit M7). Research callers pass a dataset from :func:`research_dataset`,
@@ -508,12 +528,18 @@ def train_and_save(ds: Dataset, cfg: Config, include_holdout: bool = False) -> P
         )
     model = make_model(cfg.model.name, cfg.model.params, cfg.model.random_state)
     model.fit(ds.X.iloc[train], ds.y.iloc[train].astype(int))
-    out = Path(cfg.artifacts_dir) / "models" / ds.ticker / cfg.experiment_hash()
+    code = code_hash()
+    mid = model_id(ds, cfg, code)
+    out = Path(cfg.artifacts_dir) / "models" / ds.ticker / mid
     out.mkdir(parents=True, exist_ok=True)
     joblib.dump(model, out / "model.joblib")
     card = {
         "ticker": ds.ticker,
+        "model_id": mid,
         "experiment": cfg.experiment_hash(),
+        "code_hash": code,
+        "inputs": ds.input_hashes,
+        "data_snapshot": ds.input_snapshot,
         "git_sha": _git_sha(),
         "created": datetime.now(UTC).isoformat(),
         "features": list(ds.X.columns),

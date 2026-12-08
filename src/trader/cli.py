@@ -18,8 +18,10 @@ from pathlib import Path
 import pandas as pd
 
 from trader.config import Config, load_config
+from trader.data.quality import flag_bars
 from trader.data.rates import IRX, CashRate, load_cash_rate
-from trader.data.store import cache_info, load_bars, snapshot_hash
+from trader.data.snapshots import record_snapshot
+from trader.data.store import DownloadError, cache_info, load_bars, load_bars_report
 from trader.dataset import make_dataset
 from trader.features.build import required_context
 from trader.prereg import load_prereg
@@ -82,11 +84,30 @@ def _cash(
     )
 
 
-def _snapshot(bars: dict, cash: CashRate | None) -> str:
+def _snapshot(
+    cfg: Config,
+    bars: dict,
+    cash: CashRate | None,
+    kind: str,
+    cut_before: pd.Timestamp | None = None,
+) -> str:
+    """Record every input of a run as an immutable snapshot; return its id.
+
+    The id is ``snapshot_hash`` over the frames (unchanged from earlier
+    versions); the manifest under ``data.snapshot_dir`` lets the exact frames be
+    restored with ``trader.data.snapshots.load_snapshot``.
+    """
     frames = dict(bars)
     if cash is not None:
         frames["__cash__"] = cash.returns.to_frame()
-    return snapshot_hash(frames)
+    quality = {
+        t: {k: len(v) for k, v in flag_bars(f, t).items()} for t, f in bars.items() if len(f)
+    }
+    extra = {
+        "source": cfg.data.source,
+        "cut_before": str(cut_before.date()) if cut_before is not None else None,
+    }
+    return record_snapshot(frames, cfg.data.snapshot_dir, kind, quality=quality, extra=extra)
 
 
 def _config(args: argparse.Namespace) -> Config:
@@ -113,14 +134,29 @@ def _fmt(df: pd.DataFrame, pct_cols: list[str]) -> str:
 
 def cmd_download(args: argparse.Namespace) -> int:
     cfg = _config(args)
-    args.refresh = True
-    bars, _ = _load(cfg, args)
+    context = required_context(cfg.features.columns, cfg.features.context)
+    tickers = list(cfg.tickers) + list(context.values())
+    if cfg.benchmark:
+        tickers.append(cfg.benchmark)
+    try:
+        bars, report = load_bars_report(
+            tickers, cfg.data, refresh=True, offline=args.offline, trading_mode=cfg.trading.mode
+        )
+    except DownloadError as exc:
+        for t, why in sorted(exc.failures.items()):
+            print(f"FAILED {t:10s} {why}")
+        print(f"{len(exc.failures)} ticker(s) failed; the others were cached", file=sys.stderr)
+        return 1
     for m in cache_info(bars, cfg.data):
+        q = report.quality.get(m["ticker"])
         print(
             f"{m['ticker']:10s} {m['rows']:5d} bars  {m['first_date']} -> {m['last_date']}  "
-            f"downloaded {m['downloaded_at']}  hash {m['content_hash']}  {m['path']}"
+            f"downloaded {m['downloaded_at']}  hash {m['content_hash']}  "
+            f"{q.line() if q else ''}  {m['path']}"
         )
-    print(f"snapshot {snapshot_hash(bars)}")
+    for w in report.warnings:
+        print(f"WARNING {w}")
+    print(f"snapshot {_snapshot(cfg, bars, None, 'download')}")
     return 0
 
 
@@ -147,7 +183,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     holdout_start = pd.Timestamp(load_prereg().holdout_start)
     bars = before_holdout(bars, holdout_start)
     cash = _cash(cfg, args, bars, end=holdout_start)
-    snapshot = _snapshot(bars, cash)
+    snapshot = _snapshot(cfg, bars, cash, "evaluate", cut_before=holdout_start)
     trial_class = "phase2" if args.phase2 else "exploratory"
     results, trial_no, run = evaluate_config(cfg, bars, context, snapshot, cash, trial_class)
     for res in results:
@@ -238,7 +274,7 @@ def cmd_holdout(args: argparse.Namespace) -> int:
         cfg,
         bench,
         force=args.force,
-        data_snapshot=_snapshot(bars, cash),
+        data_snapshot=_snapshot(cfg, bars, cash, "holdout", cut_before=end),
         cash=cash,
     )
     print(json.dumps(redact(rec), indent=2, default=str))
@@ -255,7 +291,9 @@ def cmd_train(args: argparse.Namespace) -> int:
             ds = holdout_dataset(t, bars, cfg, context)
         else:
             ds = research_dataset(t, bars, cfg, context)
-        print("saved", train_and_save(ds, cfg, include_holdout=args.include_holdout))
+        snap = record_snapshot(ds.inputs, cfg.data.snapshot_dir, "train", extra={"ticker": t})
+        out = train_and_save(ds, cfg, include_holdout=args.include_holdout)
+        print("saved", out, f"(inputs snapshot {snap})")
     return 0
 
 
