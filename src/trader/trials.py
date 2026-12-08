@@ -39,6 +39,7 @@ from typing import Any
 import numpy as np
 
 from trader.prereg import load_prereg, read_jsonl, run_manifest, trial_paths
+from trader.redact import redact
 
 PHASE2 = "phase2"
 EXPLORATORY = "exploratory"
@@ -84,7 +85,7 @@ def append_trial(record: dict[str, Any], paths: Any = None) -> int:
     p = paths or trial_paths()
     p.runtime.parent.mkdir(parents=True, exist_ok=True)
     with open(p.runtime, "a") as fh:
-        fh.write(json.dumps(record, default=str) + "\n")
+        fh.write(json.dumps(redact(record), default=str) + "\n")
         fh.flush()
         os.fsync(fh.fileno())
     return len(read_jsonl(p.committed)) + len(read_jsonl(p.runtime))
@@ -107,7 +108,7 @@ def new_trial_record(
         "manifest": manifest,
         "data_snapshot": data_snapshot,
         "mlflow_run_id": mlflow_run_id,
-        "config": cfg.model_dump(mode="json"),
+        "config": cfg.safe_dump(),
         "summaries": [r["summary"] for r in results],
     }
 

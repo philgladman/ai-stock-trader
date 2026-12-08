@@ -1,0 +1,11 @@
+# Offline evaluation fixture: synthetic bars and cash, no network.
+# Run from the repo root (CI does this in the test suite and inside the image):
+#   trader evaluate -c tests/fixtures/offline_eval/config.yaml --offline
+tickers: [AAA]
+benchmark: SPY
+data: {cache_dir: tests/fixtures/offline_eval/raw}
+labels: {horizon: 20, buy_threshold: 0.01, sell_threshold: -0.005}
+cv: {n_splits: 3, min_train_fraction: 0.6}
+backtest: {n_random: 50}
+model: {name: hgb}
+tracking: {experiment: offline-fixture}

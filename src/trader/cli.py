@@ -23,7 +23,8 @@ from trader.data.store import cache_info, load_bars, snapshot_hash
 from trader.dataset import make_dataset
 from trader.features.build import required_context
 from trader.prereg import load_prereg
-from trader.tracking import resolve_uri
+from trader.redact import redact
+from trader.tracking import display_uri
 
 
 def _load(cfg: Config, args: argparse.Namespace) -> tuple[dict, dict]:
@@ -216,9 +217,9 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     print(f"\ntrial #{trial_no} logged to {trials_path()} (experiment {cfg.experiment_hash()}, "
           f"data snapshot {snapshot}). {dsr_note}")  # fmt: skip
     if run.active:
-        print(f"MLflow run {run.run_id} ({resolve_uri(cfg)})")
+        print(f"MLflow run {run.run_id} ({display_uri(cfg)})")
     if args.json:
-        Path(args.json).write_text(json.dumps(results, indent=2, default=str))
+        Path(args.json).write_text(json.dumps(redact(results), indent=2, default=str))
     return 0
 
 
@@ -240,7 +241,7 @@ def cmd_holdout(args: argparse.Namespace) -> int:
         data_snapshot=_snapshot(bars, cash),
         cash=cash,
     )
-    print(json.dumps(rec, indent=2, default=str))
+    print(json.dumps(redact(rec), indent=2, default=str))
     return 0
 
 

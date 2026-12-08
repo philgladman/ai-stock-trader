@@ -1,0 +1,25 @@
+# Weekly update PRs for pinned GitHub Actions, the Docker base image digest and
+# the Python dependencies. Lock files are hash-pinned; after a pip update, check
+# that requirements.txt, requirements-alpaca.txt and requirements-dev.txt are
+# regenerated together with the `uv pip compile` commands in the README.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: {interval: weekly}
+    open-pull-requests-limit: 5
+    groups:
+      actions: {patterns: ["*"]}
+
+  - package-ecosystem: docker
+    directory: /
+    schedule: {interval: weekly}
+    open-pull-requests-limit: 2
+
+  - package-ecosystem: pip
+    directory: /
+    schedule: {interval: weekly}
+    open-pull-requests-limit: 5
+    groups:
+      python-minor-and-patch:
+        update-types: [minor, patch]

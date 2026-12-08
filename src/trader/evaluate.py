@@ -47,6 +47,7 @@ from trader.holdout_guard import scored as holdout_scored
 from trader.labels import BUY
 from trader.models import make_model
 from trader.prereg import load_prereg, run_manifest
+from trader.redact import redact
 from trader.tracking import RunLogger, tracked_run
 from trader.trials import (
     EXPLORATORY,
@@ -526,5 +527,5 @@ def train_and_save(ds: Dataset, cfg: Config, include_holdout: bool = False) -> P
     with tracked_run(cfg, "train", git_sha=card["git_sha"], bars_hash=card["bars_hash"]) as run:
         card["mlflow_run_id"] = run.run_id
         run.json(card, "model_card.json")
-    (out / "model_card.json").write_text(json.dumps(card, indent=2, default=str))
+    (out / "model_card.json").write_text(json.dumps(redact(card), indent=2, default=str))
     return out

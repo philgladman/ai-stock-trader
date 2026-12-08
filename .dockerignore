@@ -15,6 +15,7 @@ dist
 # local data, logs and tracking store
 data
 artifacts
+ledgers
 mlruns
 
 # secrets (the template is harmless and may be copied)

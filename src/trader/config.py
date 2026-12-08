@@ -167,7 +167,9 @@ class TrackingConfig(_Strict):
     under ``<dir>/artifacts`` (``mlruns/`` is gitignored)."""
 
     enabled: bool = True
-    uri: str | None = None
+    # May embed credentials (``https://user:token@host``): hidden from repr and
+    # redacted in every dump (see ``Config.safe_dump``).
+    uri: str | None = Field(default=None, repr=False)
     dir: Path = Path("mlruns")
     experiment: str = "ai-stock-trader"
 
@@ -200,6 +202,13 @@ class Config(_Strict):
     def embargo(self) -> int:
         assert self.cv.embargo is not None
         return self.cv.embargo
+
+    def safe_dump(self) -> dict[str, Any]:
+        """JSON-ready config with secrets redacted: use this for anything written or printed."""
+        from trader.redact import redact
+
+        out: dict[str, Any] = redact(self.model_dump(mode="json"))
+        return out
 
     def experiment_hash(self) -> str:
         """Stable hash of everything that changes results (paths excluded)."""

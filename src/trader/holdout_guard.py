@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from trader.prereg import load_prereg, read_jsonl, trial_paths
+from trader.redact import redact
 
 
 class HoldoutAlreadyScoredError(RuntimeError):
@@ -55,7 +56,7 @@ def prior_scorings(path: Path) -> list[dict[str, Any]]:
 
 def _append(path: Path, record: dict[str, Any]) -> None:
     with open(path, "a") as fh:
-        fh.write(json.dumps(record, default=str) + "\n")
+        fh.write(json.dumps(redact(record), default=str) + "\n")
         fh.flush()
         os.fsync(fh.fileno())
 

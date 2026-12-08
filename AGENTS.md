@@ -28,24 +28,30 @@ pytest && ruff check . && ruff format --check . && mypy
 pre-commit install            # optional: hygiene, gitleaks (staged changes), ruff and mypy on each commit
 ```
 
-- Each `lint + test` job runs: install locked deps, Lint (ruff), Type check (mypy on `src/trader`, config in `pyproject.toml`), Test (pytest). The py3.13 job also runs the pre-commit hygiene hooks (`SKIP=ruff-check,ruff-format,mypy pre-commit run --all-files`) and a gitleaks scan of the full git history (`pre-commit run gitleaks-history --hook-stage manual --all-files`), so whitespace, EOF, YAML/TOML, private-key or secret findings fail CI; run both before pushing.
+- Each `lint + test` job runs: install locked deps, Lint (ruff), Type check (mypy on `src/trader`, config in `pyproject.toml`), Test (pytest). The py3.13 job also runs the pre-commit hygiene hooks (`SKIP=ruff-check,ruff-format,mypy pre-commit run --all-files`) and a gitleaks scan of the full git history (`pre-commit run gitleaks-history --hook-stage manual --all-files`), so whitespace, EOF, YAML/TOML, private-key or secret findings fail CI; run both before pushing. Its pre-commit environments are cached (`~/.cache/pre-commit`, keyed on `.pre-commit-config.yaml`). The py3.13 job also runs `pip-audit` over all three locks; a known vulnerability fails CI. Fix it by bumping the pin and regenerating the locks, not by ignoring the advisory, unless the repo owner agrees.
 - Secret scanning uses gitleaks with its default rules plus Alpaca key rules in `.gitleaks.toml`. A finding in a pushed commit cannot be fixed by deleting the file: rotate the credential and tell the repo owner. Never rewrite history or force-push to hide it, and never add a real key to an allowlist.
-- A separate `build` job (check name `build`, runs in parallel) builds the Docker image, runs `trader --help` in it and checks it runs as uid 10001. `build` is a required check on `main`, alongside the two `lint + test` jobs; don't rename it either.
+- A separate `build` job (check name `build`, runs in parallel) builds the Docker image with buildx and a GitHub Actions layer cache, runs `trader --help` in it, checks it runs as uid 10001, and runs one offline `trader evaluate` inside the image (`--network none`) on the committed synthetic fixture `tests/fixtures/offline_eval/` (regenerate it with `python tests/fixtures/offline_eval/make_fixture.py`; never put real market data there). `build` is a required check on `main`, alongside the two `lint + test` jobs; don't rename it either.
 - Prefer adding new checks as steps inside an existing job; a new job is a new check name the repo owner must decide whether to require.
 - New code in `src/trader` needs type annotations (`disallow_untyped_defs`). Prefer fixing types over `# type: ignore`; unused ignores fail.
+- Dependabot (`.github/dependabot.yml`) opens weekly update PRs for Actions, the Docker base digest and pip. Treat them like any PR: CI must pass, and pip updates must regenerate all three locks together.
 - Tests use synthetic fixtures and must not need the network. MLflow is redirected to a temp store by an autouse fixture; tests must not write to the repo's `mlruns/`.
 
 ## Package and CLI
 
 Layout is `src/trader/`: `data/` (`store.py`, `calendar.py`, sources), `features/`, `labels.py`, `cv.py`, `models.py`, `dataset.py`, `backtest/`, `evaluate.py`, `tracking.py`, `alpaca_auth.py`, `cli.py`, `config.py`. Typed config lives in `configs/*.yaml`.
 
-Install (Python 3.12+). Runtime lock is `requirements.txt`; dev lock (adds pytest, ruff, mypy, pre-commit, stubs) is `requirements-dev.txt`. After changing dependencies in `pyproject.toml`, regenerate both with the `uv pip compile` commands in the README. Both are hash-pinned from `pyproject.toml` via `uv pip compile`. The `alpaca` extra (`alpaca-py`) is optional.
+Install (Python 3.12+). Three hash-pinned locks, all generated from `pyproject.toml` with the `uv pip compile` commands in the README; regenerate all three together after changing dependencies:
+
+- `requirements.txt`: research runtime (what the Docker image installs). No broker SDK.
+- `requirements-alpaca.txt`: the research runtime plus the `alpaca` extra (`alpaca-py`), for `data.source: alpaca`.
+- `requirements-dev.txt`: everything, plus pytest, ruff, mypy, pre-commit, pip-audit and stubs.
+
+`fastapi`, `uvicorn` and `starlette` are in every lock because `mlflow-skinny` 3 requires them; the trader never starts a server.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
 python -m pip install --require-hashes -r requirements-dev.txt
-python -m pip install --no-deps -e .          # runtime only: -r requirements.txt
-# optional Alpaca SDK: pip install -e '.[alpaca]'
+python -m pip install --no-deps -e .          # runtime only: -r requirements.txt (or requirements-alpaca.txt)
 ```
 
 `trader` subcommands: `download`, `features`, `evaluate`, `holdout`, `train`. Examples: `trader evaluate`, `trader evaluate -c configs/multi_ticker.yaml`. Generated bars, results and the MLflow store go in `data/`, `artifacts/` and `mlruns/`, which are gitignored; rebuild them with the CLI, do not commit them.
@@ -53,7 +59,8 @@ python -m pip install --no-deps -e .          # runtime only: -r requirements.tx
 - Bar cache: `data/raw/<source>/1d/<TICKER>.parquet`, with provenance (source, download time, content hash) in the Parquet schema metadata. Read and write it only through `trader.data.store`.
 - Calendar: the traded ticker is conformed to NYSE sessions (`exchange_calendars`, `XNYS`); context series are joined as of each session with `align_to_calendar`. Never back-fill.
 - Tracking: evaluate, holdout and train log MLflow runs (default `sqlite:///mlruns/mlflow.db`; override with `tracking.uri` or `MLFLOW_TRACKING_URI`; `--no-tracking` to skip). Keep `tracking` out of the experiment hash.
-- Docker: `Dockerfile` (python:3.13-slim by digest, hash-locked deps, non-root, entrypoint `trader`). Never bake secrets into the image; pass them with `--env-file`. Bump the base digest deliberately.
+- Secrets: never print, log or write a credential. `tracking.uri` may embed one, so it is hidden from `repr` and every dump goes through `trader.redact` (`Config.safe_dump()` for configs, `display_uri()` for the URI, `redact()` for records). Credential objects keep secrets out of `repr`. New code that writes or prints config or records must use these, and `tests/test_secrets.py` must keep passing.
+- Docker: `Dockerfile` (python:3.13-slim by digest, hash-locked deps, non-root, entrypoint `trader`). Never bake secrets into the image; pass them with `--env-file`. The default image installs `requirements.txt`; `--build-arg REQUIREMENTS=requirements-alpaca.txt` adds the Alpaca SDK. Bump the base digest deliberately (Dependabot proposes it).
 
 ## Features and evaluation
 

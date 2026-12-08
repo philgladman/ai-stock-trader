@@ -21,9 +21,10 @@ src/trader/
   holdout_guard.py   one-shot claim for the pinned holdout
   prereg/            locked Phase 2 pre-registration and committed trial log
   tracking.py        MLflow runs for evaluate / holdout / train
+  redact.py          masks credentials in every dump, print and record
   cli.py             `trader` command
 configs/             default.yaml (AAPL, pre-registered features), multi_ticker.yaml, legacy_test_selected.yaml (optimistic)
-tests/               no-look-ahead, calendar/store, cash rate, labels/CV, fills, ledger + nulls, DSR, tracking, end-to-end (synthetic, no network)
+tests/               no-look-ahead, calendar/store, cash rate, labels/CV, fills, ledger + nulls, DSR, tracking, secrets redaction, end-to-end (synthetic, no network; `fixtures/offline_eval/` is the committed cache the image evaluates)
 Dockerfile           slim, non-root image with `trader` as the entrypoint
 ```
 
@@ -59,14 +60,21 @@ pytest && ruff check . && ruff format --check . && mypy
 
 Optional: `pre-commit install` runs the hygiene hooks, gitleaks (on staged changes), ruff and mypy on every commit (`pre-commit run --all-files` to check everything; `pre-commit run gitleaks-history --hook-stage manual --all-files` scans the whole git history). Secret rules are gitleaks' defaults plus Alpaca key IDs and secrets (`.gitleaks.toml`).
 
-CI (pull requests only) runs Lint, Type check and Test on Python 3.12 and 3.13 in the `lint + test` jobs; the 3.13 job also runs the pre-commit hygiene hooks (ruff and mypy are skipped there because they have their own steps) and a gitleaks secret scan of the full git history. A separate `build` job builds and smoke-tests the Docker image.
+CI (pull requests only) runs Lint, Type check and Test on Python 3.12 and 3.13 in the `lint + test` jobs; the 3.13 job also runs the pre-commit hygiene hooks (ruff and mypy are skipped there because they have their own steps) a gitleaks secret scan of the full git history and a `pip-audit` scan of every lock; its pre-commit environments are cached. A separate `build` job builds the Docker image with a buildx layer cache, smoke-tests it and runs one offline `trader evaluate` inside it, with networking off, on the committed synthetic fixture in `tests/fixtures/offline_eval/`. Dependabot (`.github/dependabot.yml`) proposes weekly updates for Actions, the Docker base digest and pip.
 
-`requirements.txt` (runtime) and `requirements-dev.txt` (adds pytest, ruff, mypy, pre-commit and stubs) are generated from `pyproject.toml` with hashes:
+Three locks are generated from `pyproject.toml` with hashes. Regenerate all three together:
+
+- `requirements.txt`: the research runtime, which the Docker image installs. No broker SDK.
+- `requirements-alpaca.txt`: the research runtime plus `alpaca-py`, for `data.source: alpaca`.
+- `requirements-dev.txt`: everything, plus pytest, ruff, mypy, pre-commit, pip-audit and stubs.
 
 ```bash
-uv pip compile pyproject.toml --extra alpaca --python-version 3.12 --universal --generate-hashes -o requirements.txt
+uv pip compile pyproject.toml --python-version 3.12 --universal --generate-hashes -o requirements.txt
+uv pip compile pyproject.toml --extra alpaca --python-version 3.12 --universal --generate-hashes -o requirements-alpaca.txt
 uv pip compile pyproject.toml --extra alpaca --extra dev --python-version 3.12 --universal --generate-hashes -o requirements-dev.txt
 ```
+
+`fastapi`, `uvicorn` and `starlette` appear in every lock because `mlflow-skinny` 3 requires them. The trader never starts a server.
 
 Alpaca's SDK is `alpaca-py`. The old pin, `alpaca==1.0.0`, was an unrelated PyPI package. Copy [.env.example](.env.example) to `.env` and set the paper or live keys. `data.source: alpaca` and any later order path use:
 
@@ -89,7 +97,7 @@ The traded ticker is conformed to the real NYSE calendar (`exchange_calendars`, 
 
 ### Experiment tracking (MLflow)
 
-`trader evaluate`, `trader holdout` and `trader train` each log an MLflow run: the flattened config, git SHA, experiment hash, data snapshot hash, per-fold metrics (step = fold) and per-ticker summary metrics, plus `config.json` and `results.json`. The default store is a local SQLite database at `mlruns/mlflow.db` with artifacts in `mlruns/artifacts/`. (MLflow 3 no longer accepts the plain `./mlruns` file store by default.) To log elsewhere, set `tracking.uri` in the config or `MLFLOW_TRACKING_URI`; turn tracking off with `tracking.enabled: false` or `--no-tracking`.
+`trader evaluate`, `trader holdout` and `trader train` each log an MLflow run: the flattened config, git SHA, experiment hash, data snapshot hash, per-fold metrics (step = fold) and per-ticker summary metrics, plus `config.json` and `results.json`. The default store is a local SQLite database at `mlruns/mlflow.db` with artifacts in `mlruns/artifacts/`. (MLflow 3 no longer accepts the plain `./mlruns` file store by default.) To log elsewhere, set `tracking.uri` in the config or `MLFLOW_TRACKING_URI`; turn tracking off with `tracking.enabled: false` or `--no-tracking`. A `tracking.uri` may carry credentials (`https://user:token@host`): it is hidden from `repr`, the printed URI is redacted, and `config.json`, run tags, trial and holdout records, model cards and `--json` output all go through `trader.redact`, so a password or token never reaches stdout or disk. `tests/test_secrets.py` checks this with a fake secret.
 
 The project depends on `mlflow-skinny`, which logs runs but has no UI. To browse runs:
 
@@ -104,12 +112,13 @@ The trial ledger and the holdout guard log are in fixed locations, independent o
 
 ```bash
 docker build -t ai-stock-trader .
+docker build --build-arg REQUIREMENTS=requirements-alpaca.txt -t ai-stock-trader:alpaca .   # with alpaca-py
 docker run --rm ai-stock-trader --help
 docker run --rm -v "$PWD/data:/app/data" -v "$PWD/artifacts:/app/artifacts" \
-  -v "$PWD/mlruns:/app/mlruns" ai-stock-trader evaluate
+  -v "$PWD/ledgers:/app/ledgers" -v "$PWD/mlruns:/app/mlruns" ai-stock-trader evaluate
 ```
 
-The image uses `python:3.13-slim` pinned by digest, installs `requirements.txt` with `--require-hashes`, runs as a non-root user (uid 10001) and contains no secrets. For `data.source: alpaca`, pass keys at run time with `--env-file .env`. CI builds and smoke-tests the image on every PR in a separate `build` job.
+The image uses `python:3.13-slim` pinned by digest, installs `requirements.txt` with `--require-hashes`, runs as a non-root user (uid 10001) and contains no secrets. For `data.source: alpaca`, build with `requirements-alpaca.txt` and pass keys at run time with `--env-file .env`. Mount `ledgers/` to keep the trial and holdout records. CI builds the image on every PR in the separate `build` job and runs one offline evaluation inside it.
 
 ## Honest-evaluation rules
 
