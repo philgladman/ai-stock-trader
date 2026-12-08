@@ -7,8 +7,7 @@ import json
 import pytest
 
 from trader.config import Config
-from trader.dataset import make_dataset
-from trader.evaluate import evaluate_config, score_holdout, trial_sharpes, trials_path
+from trader.evaluate import evaluate_config, holdout_dataset, score_holdout, trials_path
 
 COLUMNS = ["ret_5d", "rsi_14", "spy_20d_pct_change", "vix_zscore"]
 CONTEXT = {"spy": "SPY", "vix": "^VIX"}
@@ -37,7 +36,7 @@ def _runs(cfg):
 
 def test_evaluate_logs_config_folds_summary_and_trial(universe, cfg, cash):
     results, trial_no, run = evaluate_config(cfg, universe, CONTEXT, "snap123", cash)
-    assert trial_no == 1 and run.active
+    assert trial_no == COMMITTED + 1 and run.active
     (r,) = _runs(cfg)
     assert r.info.run_id == run.run_id
     assert r.data.tags["kind"] == "evaluate"
@@ -56,29 +55,34 @@ def test_evaluate_logs_config_folds_summary_and_trial(universe, cfg, cash):
     assert "oos_returns" not in results[0]
 
 
+COMMITTED = 14
+
+
 def test_trial_count_counts_distinct_configs(universe, cfg, cash):
     res1, _, _ = evaluate_config(cfg, universe, CONTEXT, cash=cash)
     res2, _, _ = evaluate_config(cfg, universe, CONTEXT, cash=cash)  # same config: not a new trial
     assert res1[0]["summary"]["n_trials"] == res2[0]["summary"]["n_trials"] == 1
     cfg.model.name = "logreg"
     res3, trial_no, _ = evaluate_config(cfg, universe, CONTEXT, cash=cash)
-    assert trial_no == 3
-    assert res3[0]["summary"]["n_trials"] == 2
-    assert len(trial_sharpes(trials_path(cfg))) == 2
+    assert trial_no == COMMITTED + 3
+    # Headline DSR counts Phase 2 trials only (none yet, so N = 1) ...
+    assert res3[0]["summary"]["n_trials"] == 1
+    # ... and the all-trials DSR counts the committed exploratory trials plus these.
+    assert res3[0]["summary"]["n_trials_all"] == 33 + 2
     assert 0 <= res3[0]["summary"]["dsr"] <= 1
 
 
-def test_holdout_is_guarded_and_tracked(universe, cfg, cash):
-    ds = make_dataset("AAA", universe, cfg, CONTEXT)
-    rec = score_holdout(ds, cfg, data_snapshot="snap", cash=cash)
-    with pytest.raises(RuntimeError, match="already scored"):
-        score_holdout(ds, cfg, cash=cash)
+def test_holdout_is_guarded_and_tracked(universe, cfg, cash, pinned_in_sample):
+    ds = holdout_dataset("AAA", universe, cfg, CONTEXT)
+    rec = score_holdout({"AAA": ds}, cfg, data_snapshot="snap", cash=cash)
+    with pytest.raises(RuntimeError, match="already claimed or scored"):
+        score_holdout({"AAA": ds}, cfg, cash=cash)
     runs = [r for r in _runs(cfg) if r.data.tags["kind"] == "holdout"]
     assert len(runs) == 1  # the refused attempt left no run
     assert runs[0].info.run_id == rec["mlflow_run_id"]
-    assert runs[0].data.tags["holdout_start"] == rec["holdout_start"]
-    forced = score_holdout(ds, cfg, force=True, cash=cash)
-    assert forced["prior_scores"] == 1
+    assert runs[0].data.tags["holdout_start"] == "2018-02-01"
+    forced = score_holdout({"AAA": ds}, cfg, force=True, cash=cash)
+    assert forced["prior_scorings"] == 1
     tags = {r.info.run_id: r.data.tags for r in _runs(cfg)}
     assert tags[forced["mlflow_run_id"]]["forced"] == "True"
 
