@@ -2,23 +2,32 @@
 
 Layout::
 
-    <cache_dir>/<source>/<interval>/<TICKER>.parquet
+    <cache_dir>/<source>/<interval>/<TICKER>.parquet   current working copy
+    <snapshot_dir>/objects/<content_hash>.parquet      every version ever cached
 
-Each file carries schema metadata under the ``trader`` key: source, ticker,
-interval, ``downloaded_at`` (UTC ISO-8601), whether prices are adjusted, row
-count, first/last date and a content hash. ``snapshot_hash`` combines the
-content hashes of every ticker an experiment used, so a run can be tied to the
-exact data it saw (yfinance rewrites adjusted history after dividends).
+Each cache file carries schema metadata under the ``trader`` key: source,
+ticker, interval, ``downloaded_at`` (UTC ISO-8601), the requested range, whether
+prices are adjusted, row count, first/last date, a content hash and the quality
+report. The working copy is replaced on refresh, but the old and new versions
+are both kept as immutable, content-addressed objects (``trader.data.snapshots``),
+so a refresh never destroys the data an earlier run used.
+
+``load_bars`` checks the cache against the requested range: a cache that does
+not cover it is updated incrementally online and is an error offline. Downloads
+run in batches with retry and backoff, and a failure is reported per ticker
+instead of aborting the rest. Every frame passes ``quality.clean_bars``
+(closed sessions only, no non-positive prices, flags for odd bars).
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
-from collections.abc import Iterable
-from dataclasses import dataclass
-from datetime import UTC, datetime
+import re
+import time
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -28,18 +37,73 @@ import pyarrow.parquet as pq
 
 from trader import __version__
 from trader.config import DataConfig
+from trader.data.quality import QualityReport, clean_bars, last_closed_session
+from trader.data.snapshots import bars_hash, snapshot_hash, store_object
 
 log = logging.getLogger(__name__)
 
 BAR_COLUMNS = ["open", "high", "low", "close", "volume"]
 META_KEY = b"trader"
 INTERVAL = "1d"
+BATCH_SIZE = 20
+RETRIES = 3
+BACKOFF_SECONDS = 2.0
+# Sessions re-fetched before the cached last bar on an incremental update. If the
+# vendor's overlap differs (history re-adjusted for a dividend or split), the
+# ticker is downloaded again in full instead of stitching two adjustments.
+OVERLAP_SESSIONS = 5
+OVERLAP_RTOL = 1e-6
+# Legacy cache files (no requested_start in metadata) count as covering a start
+# up to this many days before their first bar (vendors round period starts).
+LEGACY_START_SLACK = pd.Timedelta(days=7)
+
+__all__ = [
+    "BAR_COLUMNS",
+    "BarFile",
+    "DownloadError",
+    "LoadReport",
+    "RangeMismatchError",
+    "bars_hash",
+    "cache_info",
+    "cache_path",
+    "load_bars",
+    "load_bars_report",
+    "read_bars",
+    "snapshot_hash",
+    "validate_bars",
+    "write_bars",
+]
+
+Fetch = Callable[[list[str], date | None, date | None], dict[str, pd.DataFrame]]
+
+
+class RangeMismatchError(ValueError):
+    """The cache does not cover the requested date range (and we may not download)."""
+
+
+class DownloadError(RuntimeError):
+    """One or more tickers could not be downloaded and have no usable cache."""
+
+    def __init__(self, failures: dict[str, str]):
+        self.failures = dict(failures)
+        lines = "; ".join(f"{t}: {why}" for t, why in sorted(failures.items()))
+        super().__init__(f"download failed for {len(failures)} ticker(s): {lines}")
 
 
 @dataclass(frozen=True)
 class BarFile:
     bars: pd.DataFrame
     meta: dict[str, Any]
+
+
+@dataclass
+class LoadReport:
+    """What ``load_bars_report`` did for each ticker."""
+
+    status: dict[str, str] = field(default_factory=dict)  # cache|full|incremental|stale
+    failures: dict[str, str] = field(default_factory=dict)
+    quality: dict[str, QualityReport] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
 
 
 def validate_bars(bars: pd.DataFrame, ticker: str = "?") -> pd.DataFrame:
@@ -58,36 +122,51 @@ def validate_bars(bars: pd.DataFrame, ticker: str = "?") -> pd.DataFrame:
     return out
 
 
-def bars_hash(bars: pd.DataFrame) -> str:
-    """Content hash for model cards (detects silently re-adjusted history)."""
-    h = hashlib.sha256(pd.util.hash_pandas_object(bars, index=True).to_numpy().tobytes())
-    return h.hexdigest()[:16]
-
-
-def snapshot_hash(bars: dict[str, pd.DataFrame]) -> str:
-    """One hash over every ticker's content hash (order-independent)."""
-    blob = "|".join(f"{t}:{bars_hash(b)}" for t, b in sorted(bars.items()))
-    return hashlib.sha256(blob.encode()).hexdigest()[:16]
-
-
 def cache_path(cache_dir: Path, source: str, ticker: str) -> Path:
     safe = "".join(ch if ch.isalnum() else "_" for ch in ticker.upper())
     return Path(cache_dir) / source / INTERVAL / f"{safe}.parquet"
 
 
-def write_bars(path: Path, bars: pd.DataFrame, ticker: str, source: str) -> dict[str, Any]:
+def _iso(d: date | pd.Timestamp | None) -> str | None:
+    return None if d is None else str(pd.Timestamp(d).date())
+
+
+def write_bars(
+    path: Path,
+    bars: pd.DataFrame,
+    ticker: str,
+    source: str,
+    *,
+    requested_start: date | pd.Timestamp | None = None,
+    requested_end: date | pd.Timestamp | None = None,
+    quality: QualityReport | None = None,
+    snapshot_dir: Path | None = None,
+    downloaded_at: datetime | None = None,
+) -> dict[str, Any]:
+    """Write the working copy at ``path``; with ``snapshot_dir`` keep every version.
+
+    The previous working copy (if any) and the new frame are both stored as
+    content-addressed objects before the working copy is replaced.
+    """
     meta: dict[str, Any] = {
         "ticker": ticker,
         "source": source,
         "interval": INTERVAL,
         "adjusted": True,
-        "downloaded_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "downloaded_at": (downloaded_at or datetime.now(UTC)).isoformat(timespec="seconds"),
+        "requested_start": _iso(requested_start),
+        "requested_end": _iso(requested_end),
         "rows": len(bars),
-        "first_date": str(bars.index[0].date()) if len(bars) else None,
-        "last_date": str(bars.index[-1].date()) if len(bars) else None,
+        "first_date": _iso(bars.index[0]) if len(bars) else None,
+        "last_date": _iso(bars.index[-1]) if len(bars) else None,
         "content_hash": bars_hash(bars),
+        "quality": quality.to_dict() if quality is not None else None,
         "trader_version": __version__,
     }
+    if snapshot_dir is not None:
+        if path.exists():
+            store_object(read_bars(path).bars, snapshot_dir)
+        store_object(bars, snapshot_dir)
     table = pa.Table.from_pandas(bars, preserve_index=True)
     existing = table.schema.metadata or {}
     table = table.replace_schema_metadata({**existing, META_KEY: json.dumps(meta).encode()})
@@ -105,23 +184,305 @@ def read_bars(path: Path) -> BarFile:
     return BarFile(table.to_pandas(), meta)
 
 
+# --------------------------------------------------------------------------- range
+
+
+_PERIOD = re.compile(r"^(\d+)(d|wk|mo|y)$")
+
+
+def requested_range(
+    cfg: DataConfig, now: pd.Timestamp
+) -> tuple[pd.Timestamp | None, pd.Timestamp | None]:
+    """(start, end) the config asks for; ``None`` = open (``period: max`` / no end)."""
+    end = pd.Timestamp(cfg.end) if cfg.end is not None else None
+    if cfg.start is not None:
+        return pd.Timestamp(cfg.start), end
+    if cfg.period == "max":
+        return None, end
+    m = _PERIOD.match(cfg.period)
+    if not m:
+        raise ValueError(f"unsupported data.period {cfg.period!r} (use e.g. 10y, 6mo, 30d, max)")
+    n, unit = int(m.group(1)), m.group(2)
+    offset = {
+        "d": pd.DateOffset(days=n),
+        "wk": pd.DateOffset(weeks=n),
+        "mo": pd.DateOffset(months=n),
+        "y": pd.DateOffset(years=n),
+    }[unit]
+    anchor = (end if end is not None else pd.Timestamp(now).tz_localize(None)).normalize()
+    return anchor - offset, end
+
+
+def _covers_start(meta: dict[str, Any], bars: pd.DataFrame, start: pd.Timestamp | None) -> bool:
+    if start is None:  # period: max
+        return meta.get("requested_start") is None and meta.get("first_date") is not None
+    if meta.get("requested_start"):
+        return pd.Timestamp(meta["requested_start"]) <= start
+    return len(bars) > 0 and bars.index[0] <= start + LEGACY_START_SLACK
+
+
+def _expected_last(end: pd.Timestamp, calendar: str) -> pd.Timestamp:
+    from trader.data.calendar import _calendar
+
+    cal = _calendar(calendar)
+    s = pd.Timestamp(cal.date_to_session(end.normalize(), direction="previous"))
+    return s.tz_localize(None) if s.tz is not None else s
+
+
+# --------------------------------------------------------------------------- download
+
+
+def _source_fetch(cfg: DataConfig, trading_mode: str) -> Fetch:
+    def fetch(tickers: list[str], start: date | None, end: date | None) -> dict[str, pd.DataFrame]:
+        if cfg.source == "yahoo":
+            from trader.data.yahoo import download_bars
+
+            return download_bars(tickers, period=cfg.period, start=start, end=end)
+        from trader.data.alpaca import download_bars as alpaca_download
+
+        return alpaca_download(
+            tickers, period=cfg.period, start=start, end=end, trading_mode=trading_mode
+        )
+
+    return fetch
+
+
 def download(
     tickers: Iterable[str], cfg: DataConfig, trading_mode: str = "paper"
 ) -> dict[str, pd.DataFrame]:
+    """Raw one-shot download (no cache, no retry). Prefer ``load_bars``."""
+    return _source_fetch(cfg, trading_mode)(list(dict.fromkeys(tickers)), cfg.start, cfg.end)
+
+
+def fetch_batched(
+    tickers: list[str],
+    fetch: Callable[[list[str]], dict[str, pd.DataFrame]],
+    batch_size: int = BATCH_SIZE,
+    retries: int = RETRIES,
+    backoff: float = BACKOFF_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
+    """Fetch in batches with exponential backoff; return (frames, per-ticker failures).
+
+    A batch that keeps raising is retried ticker by ticker, so one bad symbol
+    cannot take its batch down with it. An empty or missing result is a failure
+    for that ticker only.
+    """
+
+    def attempt(batch: list[str]) -> dict[str, pd.DataFrame] | str:
+        err = "unknown error"
+        for i in range(retries):
+            try:
+                return fetch(batch)
+            except Exception as exc:  # network/vendor errors are retried
+                err = f"{type(exc).__name__}: {exc}"
+                if i + 1 < retries:
+                    wait = backoff * 2**i
+                    log.warning("fetch %s failed (%s); retry in %.1fs", batch, err, wait)
+                    sleep(wait)
+        return err
+
+    frames: dict[str, pd.DataFrame] = {}
+    failures: dict[str, str] = {}
+    for i in range(0, len(tickers), batch_size):
+        batch = tickers[i : i + batch_size]
+        got = attempt(batch)
+        if isinstance(got, str):
+            if len(batch) == 1:
+                failures[batch[0]] = got
+                continue
+            singles = {}
+            for t in batch:
+                one = attempt([t])
+                if isinstance(one, str):
+                    failures[t] = one
+                else:
+                    singles.update(one)
+            got = singles
+        for t in batch:
+            if t in failures:
+                continue
+            df = got.get(t)
+            if df is None or df.empty:
+                failures[t] = "no data returned"
+            else:
+                frames[t] = df
+    return frames, failures
+
+
+def _overlap_matches(old: pd.DataFrame, new: pd.DataFrame) -> bool:
+    common = old.index.intersection(new.index)
+    if len(common) == 0:
+        return False
+    a = old.loc[common, ["open", "close"]].to_numpy()
+    b = new.loc[common, ["open", "close"]].to_numpy()
+    return bool((abs(a - b) <= OVERLAP_RTOL * abs(a)).all())
+
+
+# --------------------------------------------------------------------------- load
+
+
+def load_bars_report(
+    tickers: Iterable[str],
+    cfg: DataConfig,
+    refresh: bool = False,
+    offline: bool = False,
+    trading_mode: str = "paper",
+    *,
+    now: pd.Timestamp | None = None,
+    fetch: Fetch | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[dict[str, pd.DataFrame], LoadReport]:
+    """Bars for ``tickers`` checked against the requested range, plus a report.
+
+    * cached and covering the range: served from cache;
+    * ``refresh``: every ticker downloaded again in full;
+    * cache ends before the last closed session: incremental update online
+      (offline: served with a warning, unless ``data.end`` is explicit);
+    * cache starts after the requested start: full download online, a
+      ``RangeMismatchError`` offline;
+    * download failures: reported per ticker; a ticker with a cache falls back
+      to it (stale, with a warning) unless ``refresh``; otherwise
+      ``DownloadError`` after every other ticker has been written.
+
+    Explicit ``data.start``/``data.end`` trim the returned frames to that range.
+    """
     tickers = list(dict.fromkeys(tickers))
-    if cfg.source == "yahoo":
-        from trader.data.yahoo import download_bars
+    now = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
+    if now.tz is None:
+        now = now.tz_localize("America/New_York")
+    fetch = fetch or _source_fetch(cfg, trading_mode)
+    report = LoadReport()
+    start, end = requested_range(cfg, now)
+    closed = last_closed_session(now, cfg.calendar)
+    target = min(_expected_last(end, cfg.calendar), closed) if end is not None else closed
+    fetch_end = (target + pd.Timedelta(days=1)).date()  # vendors treat end as exclusive
 
-        return download_bars(tickers, period=cfg.period, start=cfg.start, end=cfg.end)
-    from trader.data.alpaca import download_bars as alpaca_download
+    out: dict[str, pd.DataFrame] = {}
+    cached: dict[str, pd.DataFrame] = {}
+    full: list[str] = []
+    incremental: dict[str, pd.Timestamp] = {}
+    mismatched: dict[str, str] = {}
+    for t in tickers:
+        path = cache_path(cfg.cache_dir, cfg.source, t)
+        if not path.exists():
+            full.append(t)
+            continue
+        bf = read_bars(path)
+        as_of = pd.Timestamp(bf.meta["downloaded_at"]) if bf.meta.get("downloaded_at") else None
+        bars, q = clean_bars(validate_bars(bf.bars, t), t, as_of, cfg.calendar)
+        cached[t] = bars
+        report.quality[t] = q
+        if refresh:
+            full.append(t)
+            continue
+        start_ok = _covers_start(bf.meta, bars, start)
+        end_ok = len(bars) > 0 and bars.index[-1] >= target
+        if start_ok and end_ok:
+            out[t] = bars
+            report.status[t] = "cache"
+        elif offline:
+            if not start_ok:
+                first = bf.meta.get("requested_start") or (
+                    _iso(bars.index[0]) if len(bars) else None
+                )
+                mismatched[t] = f"cache starts {first}, requested {_iso(start) or 'max'}"
+            elif end is not None:
+                last = _iso(bars.index[-1]) if len(bars) else None
+                mismatched[t] = f"cache ends {last}, requested through {_iso(target)}"
+            else:
+                out[t] = bars
+                report.status[t] = "stale"
+                report.warnings.append(
+                    f"{t}: offline cache ends {_iso(bars.index[-1])}, "
+                    f"last closed session {_iso(target)}"
+                )
+        elif not start_ok or not len(bars):
+            full.append(t)
+        else:
+            sessions_idx = bars.index[bars.index <= target]
+            k = max(0, len(sessions_idx) - OVERLAP_SESSIONS)
+            incremental[t] = bars.index[k]
+    if mismatched:
+        raise RangeMismatchError(
+            "cache does not cover the requested range (run `trader download`): "
+            + "; ".join(f"{t}: {why}" for t, why in sorted(mismatched.items()))
+        )
+    missing = [t for t in full if t not in cached]
+    if offline and missing:
+        raise FileNotFoundError(f"not cached and --offline set: {missing}")
 
-    return alpaca_download(
-        tickers,
-        period=cfg.period,
-        start=cfg.start,
-        end=cfg.end,
-        trading_mode=trading_mode,
-    )
+    fetched_at = now.tz_convert("UTC").to_pydatetime()
+
+    def save(t: str, raw: pd.DataFrame, status: str) -> None:
+        bars, q = clean_bars(validate_bars(raw, t), t, now, cfg.calendar)
+        if bars.empty:
+            report.failures[t] = "no usable bars after quality checks"
+            return
+        write_bars(
+            cache_path(cfg.cache_dir, cfg.source, t),
+            bars,
+            t,
+            cfg.source,
+            requested_start=start,
+            requested_end=end,
+            quality=q,
+            snapshot_dir=cfg.snapshot_dir,
+            downloaded_at=fetched_at,
+        )
+        out[t] = bars
+        report.quality[t] = q
+        report.status[t] = status
+
+    def run(names: list[str], since: date | None) -> dict[str, pd.DataFrame]:
+        if not names:
+            return {}
+        log.info("downloading %d tickers from %s since %s", len(names), cfg.source, since)
+        frames, failures = fetch_batched(names, lambda b: fetch(b, since, fetch_end), sleep=sleep)
+        report.failures.update(failures)
+        return frames
+
+    # full downloads: explicit start, or the configured period (start=None)
+    full_start = cfg.start if cfg.start is not None else None
+    for t, raw in run(full, full_start).items():
+        save(t, raw, "full")
+    # incremental updates, grouped by the date they resume from
+    by_since: dict[date, list[str]] = {}
+    for t, resume in incremental.items():
+        by_since.setdefault(resume.date(), []).append(t)
+    redo: list[str] = []
+    for since, names in sorted(by_since.items()):
+        for t, raw in run(names, since).items():
+            fresh, _ = clean_bars(validate_bars(raw, t), t, now, cfg.calendar)
+            old = cached[t]
+            if not _overlap_matches(old, fresh):
+                redo.append(t)  # history re-adjusted: start over
+                continue
+            merged = pd.concat([old.loc[old.index < fresh.index[0]], fresh])
+            save(t, merged, "incremental")
+    for t, raw in run(redo, full_start).items():
+        save(t, raw, "full")
+
+    hard: dict[str, str] = {}
+    for t in tickers:
+        if t in out:
+            continue
+        why = report.failures.get(t, "not downloaded")
+        if t in cached and not refresh and len(cached[t]):
+            out[t] = cached[t]
+            report.status[t] = "stale"
+            report.warnings.append(f"{t}: update failed ({why}); using cached bars")
+        else:
+            hard[t] = why
+    for w in report.warnings:
+        log.warning(w)
+    if hard:
+        raise DownloadError(hard)
+    if cfg.start is not None or cfg.end is not None:
+        lo = pd.Timestamp(cfg.start) if cfg.start is not None else None
+        hi = pd.Timestamp(cfg.end) if cfg.end is not None else None
+        out = {t: b.loc[lo:hi] for t, b in out.items()}
+    return {t: out[t] for t in tickers}, report
 
 
 def load_bars(
@@ -130,29 +491,11 @@ def load_bars(
     refresh: bool = False,
     offline: bool = False,
     trading_mode: str = "paper",
+    **kwargs: Any,
 ) -> dict[str, pd.DataFrame]:
-    """Return bars for ``tickers``, downloading anything not cached (or everything if ``refresh``)."""
-    tickers = list(dict.fromkeys(tickers))
-    out: dict[str, pd.DataFrame] = {}
-    todo: list[str] = []
-    for t in tickers:
-        path = cache_path(cfg.cache_dir, cfg.source, t)
-        if path.exists() and not refresh:
-            out[t] = read_bars(path).bars
-        else:
-            todo.append(t)
-    if todo:
-        if offline:
-            raise FileNotFoundError(f"not cached and --offline set: {todo}")
-        log.info("downloading %d tickers from %s: %s", len(todo), cfg.source, todo)
-        fresh = download(todo, cfg, trading_mode)
-        for t in todo:
-            if t not in fresh or fresh[t].empty:
-                raise RuntimeError(f"no data returned for {t}")
-            bars = validate_bars(fresh[t], t)
-            write_bars(cache_path(cfg.cache_dir, cfg.source, t), bars, t, cfg.source)
-            out[t] = bars
-    return {t: validate_bars(out[t], t) for t in tickers}
+    """Bars for ``tickers`` (see ``load_bars_report``; this drops the report)."""
+    bars, _ = load_bars_report(tickers, cfg, refresh, offline, trading_mode, **kwargs)
+    return bars
 
 
 def cache_info(tickers: Iterable[str], cfg: DataConfig) -> list[dict[str, Any]]:

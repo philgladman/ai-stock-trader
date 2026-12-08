@@ -9,7 +9,7 @@ Research harness for machine-learning trading signals, built so that a backtest 
 ```
 src/trader/
   config.py          typed config (pydantic) loaded from configs/*.yaml
-  data/              store.py (Parquet cache + provenance), calendar.py (NYSE sessions), rates.py (T-bill cash rate), yahoo.py, alpaca.py
+  data/              store.py (range-checked Parquet cache + provenance), snapshots.py (immutable snapshots), quality.py (bar checks), calendar.py (NYSE sessions), rates.py (T-bill cash rate), yahoo.py, alpaca.py
   features/          technical.py, cross_asset.py, build.py: causal features only
   labels.py          open-to-open forward-return labels matching the fills
   cv.py              purged + embargoed walk-forward, locked holdout
@@ -52,7 +52,7 @@ trader evaluate -c configs/multi_ticker.yaml     # same features, six tickers
 trader evaluate -c configs/legacy_test_selected.yaml  # optimistic original 20 features
 trader evaluate --model logreg --tickers AAPL MSFT
 trader features                                  # write feature matrices to data/features/
-trader train                                     # fit on the dev period, save model + model card
+trader train                                     # fit on the dev period, save model + card (artifacts/models/<ticker>/<model_id>)
 trader holdout                                   # score the locked holdout ONCE (see rules)
 trader evaluate --no-tracking                    # skip MLflow for a throwaway run
 pytest && ruff check . && ruff format --check . && mypy
@@ -87,7 +87,17 @@ Generated data (`data/`), results (`artifacts/`) and the MLflow store (`mlruns/`
 
 ### Data cache
 
-`trader download` writes one Parquet file per ticker to `data/raw/<source>/1d/<TICKER>.parquet` (for example `data/raw/yahoo/1d/AAPL.parquet`). Each file carries metadata in its Parquet schema: source, interval, adjusted, download time (UTC), row count, first and last date, a content hash and the package version. `trader download` prints it, and every evaluate run records a *data snapshot* hash over all the bars it used, so a result can be traced to the exact data. Files from the old flat layout (`data/raw/AAPL.parquet`) are ignored; run `trader download` once.
+`trader download` writes one Parquet file per ticker to `data/raw/<source>/1d/<TICKER>.parquet` (for example `data/raw/yahoo/1d/AAPL.parquet`). Each file carries metadata in its Parquet schema: source, interval, adjusted, download time (UTC), the requested start and end, row count, first and last date, a content hash, the quality report and the package version. `trader download` prints it with a one-line quality summary per ticker. Files from the old flat layout (`data/raw/AAPL.parquet`) are ignored; run `trader download` once.
+
+**Range-checked cache.** Every load checks the cache against the range the config asks for (`data.start`/`data.end`, or `data.period` counted back from today). A cache that covers it is used as is. Online, a cache that ends before the last closed session is updated incrementally: the last few sessions are fetched again, and if they differ from the cache (Yahoo re-adjusted the history after a dividend or split) the ticker is downloaded again in full rather than stitched. A cache that starts too late is downloaded in full. With `--offline`, a cache that starts too late or misses an explicit `data.end` is an error (`RangeMismatchError`); one that merely ends before the last session is used with a warning. An explicit `data.start`/`data.end` also trims the returned bars to that range.
+
+**Batched downloads.** Tickers are fetched in batches of 20, each retried up to three times with exponential backoff; a batch that keeps failing is retried ticker by ticker. Failures are reported per ticker, and every ticker that did download is still cached. A ticker whose update failed falls back to its cache with a warning, except under `trader download` (a refresh), which exits non-zero and lists every failure.
+
+**Immutable snapshots.** The working copy above is replaced on refresh, but every version is also kept under `data/snapshots/objects/<content_hash>.parquet`, named by its content hash and never overwritten. Each `evaluate`, `holdout`, `train` and `download` run writes a manifest, `data/snapshots/manifests/<snapshot_id>.json`, listing every input it used (target tickers, context series, the benchmark and the cash series) with its object hash, the holdout cut and per-series quality flags. `trader.data.snapshots.load_snapshot(snapshot_id, "data/snapshots")` returns exactly those frames, however often the cache has been refreshed since. The snapshot id is the same `snapshot_hash` that trial and prediction ledgers have always recorded. `data.snapshot_dir` moves the store; like `data.cache_dir`, it is not part of the experiment hash.
+
+**Model ids.** `trader train` saves to `artifacts/models/<ticker>/<model_id>`, where the id hashes the experiment hash, the code hash and the content hash of every input series, context included. A refit on refreshed data, or with a different context series, gets a new directory instead of overwriting the old model. The model card records `model_id`, `code_hash`, the per-input hashes and the inputs' snapshot id.
+
+**Bar quality** (`trader.data.quality`). Dropped before use: bars with a zero or negative open, high, low or close (CL=F settled at -37.63 on 2020-04-20), bars dated on a weekend (vendor partial prints), and bars dated after the last *closed* NYSE session as of the download time (close plus 30 minutes), so an intraday download never caches a partial bar. Flagged in the report but kept: high/low inconsistent with open/close, close-to-close moves above 50%, and the same non-zero volume five or more sessions in a row. Rate series (`^IRX`, `^FVX`, `^TNX`, `^TYX`) are yields, so zero or negative values there are flagged, not dropped. The checks run on download and again on every read, so caches written before them are cleaned too.
 
 ### Cash rate
 
@@ -136,7 +146,7 @@ These rules are enforced in code and covered by tests. Changing them invalidates
 10. **Every trial counts.** Each `trader evaluate` run appends its config, code hash, run manifest, data snapshot and results to the fixed trial ledger (`ledgers/trials.jsonl`; the committed history is `src/trader/prereg/trial_ledger.jsonl`). With enough configs, something always looks good by luck, so every summary reports the **deflated Sharpe ratio** (Bailey & López de Prado, 2014). A trial is one distinct (config, code hash, ticker), so re-running an identical config on identical code is not a new trial, but changing the code is. Two DSRs are computed. `dsr_phase2_only` counts Phase 2 trials only, with N at least 1 and the cross-trial Sharpe variance floored at an annualised SD of 0.36. `dsr_all_trials` counts every logged trial, including the 21 retired single-ticker trials from before the continuous ledger and trials #13 and #14; its cross-trial variance uses all of those Sharpes, floored the same way. The headline `dsr` depends on the run: only a registered Phase 2 trial (`trader evaluate --phase2`, logged with `trial_class: phase2`) gets `dsr_phase2_only` as its headline. Every other run is exploratory, and its headline `dsr` is the all-trials-deflated `dsr_all_trials`; `dsr_phase2_only` is then a labelled secondary column. An undeflated N = 1 DSR is never the headline of an exploratory run. The summary records which one is the headline in `dsr_headline`. All Sharpe ratios are net of costs and in excess of cash. A DSR below 0.95 means the result is not distinguishable from selection luck.
 11. **Fresh models per fold.** Pipelines (median imputer, scaler, model) are built new for every fit, and imputation statistics come from training rows only.
 
-Known limits that remain: yfinance is unofficial and its adjusted history changes after dividends, which is why model cards store a `bars_hash` and runs log a data snapshot hash. Results are fragile to that: a re-download whose prices differed by at most 0.0002 moved AAPL from +4.23% (4 of 5 folds) to +3.88% (3 of 5). The tickers are a hindsight universe, picked in 2026. The default feature set is pre-registered (technical plus SPY and VIX, no peer stocks). The original 20 features, in `configs/legacy_test_selected.yaml`, were chosen with test-set importance; treat those results as optimistic. Context series close at different times, but because fills happen at the next open, everything used was public before the fill.
+Known limits that remain: yfinance is unofficial and its adjusted history changes after dividends, which is why model cards store per-input hashes and runs record an immutable data snapshot that can be reloaded. Results are fragile to that: a re-download whose prices differed by at most 0.0002 moved AAPL from +4.23% (4 of 5 folds) to +3.88% (3 of 5). The tickers are a hindsight universe, picked in 2026. The default feature set is pre-registered (technical plus SPY and VIX, no peer stocks). The original 20 features, in `configs/legacy_test_selected.yaml`, were chosen with test-set importance; treat those results as optimistic. Context series close at different times, but because fills happen at the next open, everything used was public before the fill.
 
 ## Phase 2 pre-registration and trial log
 
@@ -185,7 +195,7 @@ From `trader evaluate -c configs/multi_ticker.yaml` on Yahoo data downloaded Dec
 
 No DSR reaches 0.95 (hurdle `sr0_annual` = 0.84 with 33 trials). AAPL and XOM beat their matched random portfolios at p < 0.05, but those are two of six tickers after many configs, so this is not a pass. Before the continuous ledger, the same run reported AAPL +3.88% mean excess per fold and a Sharpe of 1.00 against zero; per-fold numbers are now diagnostics only.
 
-The optimistic `configs/legacy_test_selected.yaml` (20 columns chosen with test-set importance) has not been re-run through the ledger; its Phase 1 numbers are retired.
+The optimistic `configs/legacy_test_selected.yaml` (20 columns chosen with test-set importance) has not been re-run through the ledger; its Phase 1 numbers are retired. It is also the only config that uses CL=F (oil), and the bar quality checks now drop CL=F's -37.63 settlement on 2020-04-20, so a re-run would not reproduce those numbers in any case.
 
 ## Goals
 
