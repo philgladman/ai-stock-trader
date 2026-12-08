@@ -30,6 +30,12 @@ from trader.tracking import display_uri
 
 
 def _load(cfg: Config, args: argparse.Namespace) -> tuple[dict, dict]:
+    if cfg.data.source == "alpaca":
+        logging.getLogger(__name__).warning(
+            "data.source alpaca uses the free IEX feed (a small share of consolidated "
+            "volume, history from 2016) and is cached separately under alpaca_iex/; "
+            "research and the pre-registration use Yahoo (audit L7)"
+        )
     context = required_context(cfg.features.columns, cfg.features.context)
     tickers = list(cfg.tickers) + list(context.values())
     if cfg.benchmark:
@@ -226,6 +232,16 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         print(_fmt(summary[cols], pct))
         print()
     print("Sharpe is net of costs and in excess of cash. Per-fold numbers are diagnostics only.")
+    if "execution_prices" in summary:
+        basis = ", ".join(
+            f"{r['ticker']}={r['execution_prices']}" for r in summary.to_dict("records")
+        )
+        print(
+            f"Execution prices: {basis} (features use adjusted prices). Missing sessions: "
+            f"{int(summary['oos_sessions_without_bar'].sum())} without a bar, "
+            f"{int(summary['entries_skipped'].sum())} entries skipped, "
+            f"{int(summary['exits_carried'].sum())} exits carried to the next open."
+        )
     if "random_draws" in summary:
         print(f"Random portfolios: {int(first['random_draws'])} draws matched on exposure and "
               f"turnover (seed {cfg.backtest.seed}); p = (1 + draws >= candidate) / (n + 1).")  # fmt: skip
