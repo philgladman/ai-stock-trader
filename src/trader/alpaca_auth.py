@@ -15,7 +15,7 @@ a live pair of the same shape:
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 PAPER_API_KEY_ID = "ALPACA_PAPER_API_KEY_ID"
 PAPER_API_SECRET_KEY = "ALPACA_PAPER_API_SECRET_KEY"
@@ -40,10 +40,20 @@ class MissingAlpacaCredentialsError(RuntimeError):
 
 @dataclass(frozen=True)
 class AlpacaCredentials:
+    """Resolved keys. ``repr()`` never shows the secret (or the full key id), so a
+    logged or printed object cannot leak them (audit R5)."""
+
     mode: str
-    key_id: str
-    secret_key: str
+    key_id: str = field(repr=False)
+    secret_key: str = field(repr=False)
     trading_url: str
+
+    def __repr__(self) -> str:
+        masked = f"{self.key_id[:2]}***" if self.key_id else "***"
+        return (
+            f"AlpacaCredentials(mode={self.mode!r}, key_id={masked!r}, "
+            f"secret_key='***', trading_url={self.trading_url!r})"
+        )
 
 
 def live_opt_in_enabled(env: dict[str, str] | None = None) -> bool:

@@ -6,9 +6,11 @@ hash, data snapshot hash, run kind and trial count; per-fold metrics
 (``<TICKER>/fold/<metric>`` with ``step`` = fold number); summary metrics
 (``<TICKER>/<metric>``); and the full config and results as JSON artifacts.
 
-``artifacts/trials.jsonl`` and ``artifacts/holdout_log.jsonl`` stay the source of
-truth for the trial count and the holdout guard; each record stores the MLflow
-run id so the two can be cross-referenced.
+The fixed ledgers (``ledgers/trials.jsonl``, ``ledgers/holdout_log.jsonl`` and the
+committed ``src/trader/prereg/trial_ledger.jsonl``) stay the source of truth for the
+trial count and the holdout guard; each record stores the MLflow run id so the two
+can be cross-referenced. Everything sent to MLflow is redacted first
+(:mod:`trader.redact`); the tracking URI itself is never logged.
 """
 
 from __future__ import annotations
@@ -25,10 +27,16 @@ from typing import Any
 
 from trader import __version__
 from trader.config import Config
+from trader.redact import redact, redact_uri
 
 log = logging.getLogger(__name__)
 
 _KEY_OK = re.compile(r"[^A-Za-z0-9_\-./ ]")
+
+
+def display_uri(cfg: Config) -> str:
+    """The tracking URI with any credentials redacted, for printing and logging."""
+    return redact_uri(resolve_uri(cfg))
 
 
 def resolve_uri(cfg: Config) -> str:
@@ -76,7 +84,8 @@ class RunLogger:
 
     def tags(self, tags: Mapping[str, Any]) -> None:
         if self._mlflow:
-            self._mlflow.set_tags({k: str(v) for k, v in tags.items() if v is not None})
+            safe = redact({k: str(v) for k, v in tags.items() if v is not None})
+            self._mlflow.set_tags(safe)
 
     def summary(self, ticker: str, metrics: Mapping[str, Any]) -> None:
         if self._mlflow:
@@ -95,7 +104,7 @@ class RunLogger:
 
     def json(self, obj: Any, name: str) -> None:
         if self._mlflow:
-            self._mlflow.log_dict(obj, name)
+            self._mlflow.log_dict(redact(obj), name)
 
 
 @contextmanager
@@ -139,5 +148,5 @@ def tracked_run(cfg: Config, kind: str, **tags: Any) -> Iterator[RunLogger]:
                 **tags,
             }
         )
-        logger.json(cfg.model_dump(mode="json"), "config.json")
+        logger.json(cfg.safe_dump(), "config.json")
         yield logger
