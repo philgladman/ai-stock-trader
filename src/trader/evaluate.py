@@ -32,13 +32,29 @@ from trader.backtest.metrics import (
     sharpe_of_returns,
 )
 from trader.config import Config
-from trader.cv import holdout_bounds, purged_train_indices, walk_forward_plan
+from trader.cv import (
+    dev_end_by_date,
+    holdout_bounds,
+    holdout_bounds_by_date,
+    purged_train_indices,
+    walk_forward_plan,
+)
 from trader.data.rates import CashRate, annualised, zero_cash
 from trader.data.store import bars_hash
 from trader.dataset import Dataset, make_dataset
+from trader.holdout_guard import claim_holdout, record_result
+from trader.holdout_guard import scored as holdout_scored
 from trader.labels import BUY
 from trader.models import make_model
+from trader.prereg import load_prereg, run_manifest
 from trader.tracking import RunLogger, tracked_run
+from trader.trials import (
+    EXPLORATORY,
+    append_trial,
+    collect_trials,
+    dsr_inputs,
+    new_trial_record,
+)
 
 log = logging.getLogger(__name__)
 
@@ -241,6 +257,7 @@ def walk_forward(
         cfg.cv.min_train_fraction,
         cfg.embargo,
         cfg.cv.holdout_bars,
+        bounds=ds.bounds,
     )
     windows = [score_window(ds, f.train, f.test, cfg, benchmark_bars) for f in plan.folds]
     folds = [{"fold": i + 1, **w.metrics} for i, w in enumerate(windows)]
@@ -255,17 +272,38 @@ def walk_forward(
         "ticker": ds.ticker,
         "folds": len(folds),
         "dev_period": f"{ds.X.index[0].date()} -> {ds.X.index[plan.dev_end - 1].date()}",
-        "holdout_period": (
-            f"{ds.X.index[plan.holdout[0]].date()} -> {ds.X.index[-1].date()} (locked)"
-            if len(plan.holdout)
-            else "none"
-        ),
+        "holdout_period": _holdout_label(ds, plan),
         **report,
         # Per-fold numbers: diagnostics only (each fold simulated on its own).
         "folds_beating_bh": int((df["excess_vs_bh"] > 0).sum()),
         "mean_fold_excess_vs_bh": float(df["excess_vs_bh"].mean()),
     }
     return {"summary": summary, "folds": folds, "oos_returns": strat.excess_returns}
+
+
+def _holdout_label(ds: Dataset, plan: Any) -> str:
+    if ds.bounds is not None:
+        pre = load_prereg()
+        gap = len(ds.X) - plan.dev_end
+        return (
+            f"{pre.holdout_start} -> {pre.holdout_end} (pinned by pre-registration; "
+            f"{gap} embargo sessions before it)"
+        )
+    if len(plan.holdout):
+        return f"{ds.X.index[plan.holdout[0]].date()} -> {ds.X.index[-1].date()} (locked)"
+    return "none"
+
+
+def research_dataset(
+    ticker: str, bars: dict[str, pd.DataFrame], cfg: Config, context: dict[str, str]
+) -> Dataset:
+    """Dataset for research paths: nothing dated on or after the pinned holdout start,
+    development ending on the pre-registered dev end (then the embargo)."""
+    pre = load_prereg()
+    ds = make_dataset(ticker, bars, cfg, context, data_end=pd.Timestamp(pre.holdout_start))
+    dev_end = dev_end_by_date(pd.DatetimeIndex(ds.X.index), pd.Timestamp(pre.dev_oos_end))
+    ds.bounds = (dev_end, len(ds.X))
+    return ds
 
 
 def _git_sha() -> str | None:
@@ -277,77 +315,44 @@ def _git_sha() -> str | None:
         return None
 
 
-def _append_jsonl(path: Path, record: dict) -> int:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a") as fh:
-        fh.write(json.dumps(record, default=str) + "\n")
-    with open(path) as fh:
-        return sum(1 for _ in fh)
+def trials_path(cfg: Config | None = None) -> Path:
+    """The fixed runtime trial ledger (``<repo>/ledgers/trials.jsonl``).
 
-
-def trials_path(cfg: Config) -> Path:
-    return Path(cfg.artifacts_dir) / "trials.jsonl"
-
-
-def log_trial(
-    cfg: Config,
-    results: list[dict],
-    mlflow_run_id: str | None = None,
-    data_snapshot: str | None = None,
-) -> int:
-    """Record every evaluated configuration. The trial count is what a deflated
-    Sharpe ratio needs: the more configs you try, the higher the bar."""
-    record = {
-        "time": datetime.now(UTC).isoformat(),
-        "experiment": cfg.experiment_hash(),
-        "git_sha": _git_sha(),
-        "data_snapshot": data_snapshot,
-        "mlflow_run_id": mlflow_run_id,
-        "config": cfg.model_dump(mode="json"),
-        "summaries": [r["summary"] for r in results],
-    }
-    return _append_jsonl(trials_path(cfg), record)
-
-
-def trial_sharpes(path: Path) -> dict[tuple[str, str], float]:
-    """Latest annualised OOS Sharpe per distinct (experiment, ticker) in the trial log.
-
-    Each distinct pair is one strategy tried; re-running an identical config
-    on the same ticker is not a new trial.
+    ``cfg`` is ignored: the ledger used to live under ``artifacts_dir``, which the
+    config could move (audit C1).
     """
-    out: dict[tuple[str, str], float] = {}
-    if not path.exists():
-        return out
-    for line in path.read_text().splitlines():
-        if not line.strip():
-            continue
-        rec = json.loads(line)
-        for s in rec.get("summaries", []):
-            sr = s.get("oos_strat_sharpe")
-            if sr is not None and np.isfinite(sr):
-                out[(rec["experiment"], s["ticker"])] = float(sr)
-    return out
+    from trader.prereg import trial_paths
+
+    return trial_paths().runtime
 
 
-def apply_deflated_sharpe(cfg: Config, results: list[dict]) -> int:
-    """Add DSR to each summary, counting prior trials plus this run's. Returns N."""
-    trials = trial_sharpes(trials_path(cfg))
+def apply_deflated_sharpe(cfg: Config, results: list[dict], trial_class: str = EXPLORATORY) -> int:
+    """Add the headline DSR (Phase 2 trials, N >= 1, variance floored) and
+    ``dsr_all_trials`` (every logged trial, including the retired exploratory ones).
+    Returns the headline N."""
+    inputs = dsr_inputs(
+        collect_trials(),
+        {
+            (cfg.experiment_hash(), r["summary"]["ticker"]): r["summary"]["oos_strat_sharpe"]
+            for r in results
+        },
+        trial_class,
+    )
     for r in results:
-        trials[(cfg.experiment_hash(), r["summary"]["ticker"])] = r["summary"]["oos_strat_sharpe"]
-    n_trials = len(trials)
-    per_period = np.array(list(trials.values())) / np.sqrt(TRADING_DAYS)
-    var_sr = float(per_period.var(ddof=1)) if len(per_period) > 1 else 0.0
-    for r in results:
-        d = deflated_sharpe(r["oos_returns"], n_trials, var_sr)
+        head = deflated_sharpe(r["oos_returns"], inputs["n_phase2"], inputs["var_phase2"])
+        all_ = deflated_sharpe(r["oos_returns"], inputs["n_all"], inputs["var_all"])
         r["summary"].update(
             {
-                "n_trials": n_trials,
-                "psr": d.get("psr", float("nan")),
-                "dsr": d["dsr"],
-                "sr0_annual": d.get("sr0_annual", float("nan")),
+                "n_trials": inputs["n_phase2"],
+                "psr": head.get("psr", float("nan")),
+                "dsr": head["dsr"],
+                "sr0_annual": head.get("sr0_annual", float("nan")),
+                "n_trials_all": inputs["n_all"],
+                "dsr_all_trials": all_["dsr"],
+                "sr0_all_annual": all_.get("sr0_annual", float("nan")),
             }
         )
-    return n_trials
+    return int(inputs["n_phase2"])
 
 
 def _require_cash(cfg: Config, cash: CashRate | None) -> None:
@@ -364,14 +369,15 @@ def evaluate_config(
     context: dict[str, str],
     data_snapshot: str | None = None,
     cash: CashRate | None = None,
+    trial_class: str = EXPLORATORY,
 ) -> tuple[list[dict], int, RunLogger]:
-    """Walk-forward every ticker, add DSR, log to MLflow and the trial log."""
+    """Walk-forward every ticker on data before the pinned holdout, add DSR, log."""
     _require_cash(cfg, cash)
     bench = bars.get(cfg.benchmark) if cfg.benchmark else None
     with tracked_run(cfg, "evaluate", git_sha=_git_sha(), data_snapshot=data_snapshot) as run:
         results = []
         for t in cfg.tickers:
-            ds = make_dataset(t, bars, cfg, context)
+            ds = research_dataset(t, bars, cfg, context)
             results.append(walk_forward(ds, cfg, bench if t != cfg.benchmark else None, cash))
         n_trials = apply_deflated_sharpe(cfg, results)
         for r in results:
@@ -380,76 +386,103 @@ def evaluate_config(
             run.summary(r["summary"]["ticker"], r["summary"])
         run.tags({"n_trials": n_trials})
         run.json(results, "results.json")
-        trial_no = log_trial(cfg, results, run.run_id, data_snapshot)
-        run.tags({"trial_number": trial_no})
+        trial_no = append_trial(
+            new_trial_record(cfg, results, trial_class, run.run_id, data_snapshot)
+        )
+        run.tags({"trial_number": trial_no, "trial_class": trial_class})
     return results, trial_no, run
 
 
+def holdout_dataset(
+    ticker: str, bars: dict[str, pd.DataFrame], cfg: Config, context: dict[str, str]
+) -> Dataset:
+    """The one-time scoring path: data up to and including the pinned holdout end."""
+    pre = load_prereg()
+    end = pd.Timestamp(pre.holdout_end) + pd.Timedelta(days=1)
+    ds = make_dataset(ticker, bars, cfg, context, data_end=end)
+    dev_end, hs = holdout_bounds_by_date(
+        pd.DatetimeIndex(ds.X.index), pd.Timestamp(pre.holdout_start), cfg.embargo
+    )
+    ds.bounds = (dev_end, hs)
+    return ds
+
+
 def score_holdout(
-    ds: Dataset,
+    datasets: dict[str, Dataset],
     cfg: Config,
     benchmark_bars: pd.DataFrame | None = None,
     force: bool = False,
     data_snapshot: str | None = None,
     cash: CashRate | None = None,
 ) -> dict:
-    """Train on the purged development set, score the locked holdout once."""
+    """Score the pinned holdout ONCE, for all tickers in one claim.
+
+    Takes the ledger lock, refuses if the pinned holdout was already claimed or
+    scored, writes a claim record, then scores. ``datasets`` must come from
+    :func:`holdout_dataset`.
+    """
     _require_cash(cfg, cash)
-    n = len(ds.X)
-    dev_end, holdout_start = holdout_bounds(n, cfg.cv.holdout_bars, cfg.embargo)
-    if holdout_start >= n:
-        raise ValueError("cv.holdout_bars is 0; nothing to score")
-    key = {"ticker": ds.ticker, "holdout_start": str(ds.X.index[holdout_start].date())}
-    log_path = Path(cfg.artifacts_dir) / "holdout_log.jsonl"
-    prior = []
-    if log_path.exists():
-        prior = [
-            r
-            for r in map(json.loads, log_path.read_text().splitlines())
-            if all(r.get(k) == v for k, v in key.items())
-        ]
-    if prior and not force:
-        raise RuntimeError(
-            f"holdout for {key} was already scored {len(prior)}x "
-            f"(experiments {[r['experiment'] for r in prior]}). Re-scoring after changes turns "
-            "the holdout into a selection set. Pass --force only if you accept that."
-        )
-    train = purged_train_indices(dev_end, holdout_start, ds.label_end, cfg.embargo, ds.has_label)
-    test = np.arange(holdout_start, n)
-    with tracked_run(
-        cfg,
-        "holdout",
-        git_sha=_git_sha(),
-        data_snapshot=data_snapshot,
-        holdout_ticker=ds.ticker,
-        holdout_start=key["holdout_start"],
-        prior_scores=len(prior),
-        forced=bool(prior),
-    ) as run:
-        w = score_window(ds, train, test, cfg, benchmark_bars)
-        ledger, _ = continuous_report(ds.bars.iloc[test], w.predictions, cfg, benchmark_bars, cash)
-        run.summary(f"{ds.ticker}/holdout", ledger)
-        record = {
-            **key,
-            "time": datetime.now(UTC).isoformat(),
-            "experiment": cfg.experiment_hash(),
-            "git_sha": _git_sha(),
-            "data_snapshot": data_snapshot,
-            "mlflow_run_id": run.run_id,
-            "prior_scores": len(prior),
-            "metrics": ledger,
-            "window_diagnostics": w.metrics,
-        }
-        run.json(record, "holdout.json")
-        # Write the guard record last-but-inside the run: if scoring crashed, no record.
-        _append_jsonl(log_path, record)
+    pre = load_prereg()
+    manifest = run_manifest()
+    with claim_holdout(cfg.experiment_hash(), manifest, force=force) as claim:
+        per_ticker: dict[str, Any] = {}
+        with tracked_run(
+            cfg,
+            "holdout",
+            git_sha=manifest["git_sha"],
+            data_snapshot=data_snapshot,
+            holdout_start=pre.holdout_start.isoformat(),
+            prior_scores=claim["prior_scorings"],
+            forced=claim["forced"],
+        ) as run:
+            for ticker, ds in datasets.items():
+                assert ds.bounds is not None
+                dev_end, holdout_start = ds.bounds
+                n = len(ds.X)
+                end = int(ds.X.index.searchsorted(pd.Timestamp(pre.holdout_end), side="right"))
+                train = purged_train_indices(
+                    dev_end, holdout_start, ds.label_end, cfg.embargo, ds.has_label
+                )
+                test = np.arange(holdout_start, min(end, n))
+                if len(test) == 0:
+                    raise ValueError(f"{ticker}: no rows inside the pinned holdout")
+                w = score_window(ds, train, test, cfg, benchmark_bars)
+                ledger, _ = continuous_report(
+                    ds.bars.iloc[test], w.predictions, cfg, benchmark_bars, cash
+                )
+                per_ticker[ticker] = {"ledger": ledger, "window_diagnostics": w.metrics}
+                run.summary(f"{ticker}/holdout", ledger)
+            record = {
+                "time": datetime.now(UTC).isoformat(),
+                "experiment": cfg.experiment_hash(),
+                "manifest": manifest,
+                "data_snapshot": data_snapshot,
+                "mlflow_run_id": run.run_id,
+                "prior_scorings": claim["prior_scorings"],
+                "forced": claim["forced"],
+                "tickers": per_ticker,
+            }
+            run.json(record, "holdout.json")
+        record_result(record)
     return record
 
 
 def train_and_save(ds: Dataset, cfg: Config, include_holdout: bool = False) -> Path:
-    """Fit on purged development rows (or all labelled rows) and save model + card."""
-    n = len(ds.X)
-    dev_end, holdout_start = holdout_bounds(n, cfg.cv.holdout_bars, cfg.embargo)
+    """Fit on purged development rows (or all labelled rows) and save model + card.
+
+    ``include_holdout`` is refused unless the pinned holdout has been scored
+    (audit M7). Research callers pass a dataset from :func:`research_dataset`,
+    which contains nothing dated on or after the pinned holdout start.
+    """
+    if include_holdout and not holdout_scored():
+        raise RuntimeError(
+            "--include-holdout needs the pinned holdout to have been scored once "
+            "with `trader holdout` first"
+        )
+    if ds.bounds is not None:
+        dev_end, holdout_start = ds.bounds
+    else:
+        dev_end, holdout_start = holdout_bounds(len(ds.X), cfg.cv.holdout_bars, cfg.embargo)
     if include_holdout:
         train = np.flatnonzero(ds.has_label)
     else:

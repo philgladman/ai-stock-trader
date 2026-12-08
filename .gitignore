@@ -21,3 +21,6 @@ __pycache__/
 
 # MLflow local tracking store
 /mlruns/
+
+# Fixed trial and holdout ledgers (runtime; the committed record is in src/trader/prereg)
+/ledgers/

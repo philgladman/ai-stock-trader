@@ -22,6 +22,7 @@ from trader.data.rates import IRX, CashRate, load_cash_rate
 from trader.data.store import cache_info, load_bars, snapshot_hash
 from trader.dataset import make_dataset
 from trader.features.build import required_context
+from trader.prereg import load_prereg
 from trader.tracking import resolve_uri
 
 
@@ -40,11 +41,27 @@ def _load(cfg: Config, args: argparse.Namespace) -> tuple[dict, dict]:
     return bars, context
 
 
-def _cash(cfg: Config, args: argparse.Namespace, bars: dict) -> CashRate | None:
-    """FRED DTB3 cash returns on the sessions spanned by ``bars`` (None if disabled)."""
+def before_holdout(frames: dict, end: pd.Timestamp) -> dict:
+    """Drop rows dated on or after ``end`` (the pinned holdout start)."""
+    return {t: f.loc[f.index < end] for t, f in frames.items()}
+
+
+def _cash(
+    cfg: Config,
+    args: argparse.Namespace,
+    bars: dict,
+    end: pd.Timestamp | None = None,
+) -> CashRate | None:
+    """FRED DTB3 cash returns on the sessions spanned by ``bars`` (None if disabled).
+
+    ``end`` cuts the sessions (research paths pass the pinned holdout start).
+    """
     if cfg.backtest.cash != "dtb3":
         return None
     from trader.data.calendar import sessions
+
+    if end is not None:
+        bars = before_holdout(bars, end)
 
     first = min(b.index[0] for b in bars.values() if len(b))
     last = max(b.index[-1] for b in bars.values() if len(b))
@@ -109,6 +126,7 @@ def cmd_download(args: argparse.Namespace) -> int:
 def cmd_features(args: argparse.Namespace) -> int:
     cfg = _config(args)
     bars, context = _load(cfg, args)
+    bars = before_holdout(bars, pd.Timestamp(load_prereg().holdout_start))
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     for t in cfg.tickers:
@@ -125,9 +143,12 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
 
     cfg = _config(args)
     bars, context = _load(cfg, args)
-    cash = _cash(cfg, args, bars)
+    holdout_start = pd.Timestamp(load_prereg().holdout_start)
+    bars = before_holdout(bars, holdout_start)
+    cash = _cash(cfg, args, bars, end=holdout_start)
     snapshot = _snapshot(bars, cash)
-    results, trial_no, run = evaluate_config(cfg, bars, context, snapshot, cash)
+    trial_class = "phase2" if args.phase2 else "exploratory"
+    results, trial_no, run = evaluate_config(cfg, bars, context, snapshot, cash, trial_class)
     for res in results:
         t = res["summary"]["ticker"]
         folds = pd.DataFrame(res["folds"])
@@ -159,7 +180,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     stats = [
         "ticker", "random_p_value", "random_percentile", "random_median_sharpe",
         "excess_vs_random", "turnover_per_year", "hit_rate", "n_trials", "psr", "dsr",
-        "sr0_annual", "folds_beating_bh", "mean_fold_excess_vs_bh",
+        "sr0_annual", "n_trials_all", "dsr_all_trials", "sr0_all_annual", "folds_beating_bh", "mean_fold_excess_vs_bh",
     ]  # fmt: skip
     for cols in (main, stats):
         cols = [c for c in cols if c in summary]
@@ -179,8 +200,11 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         "; ".join(f"{s['ticker']} {s['holdout_period']}" for s in summary.to_dict("records")),
     )
     n_trials = int(summary["n_trials"].iloc[0])
-    print(f"\ntrial #{trial_no} logged to {trials_path(cfg)} (experiment {cfg.experiment_hash()}, "
-          f"data snapshot {snapshot}). DSR counts {n_trials} distinct config x ticker trials.")  # fmt: skip
+    n_all = int(summary["n_trials_all"].iloc[0])
+    print(f"\ntrial #{trial_no} logged to {trials_path()} (experiment {cfg.experiment_hash()}, "
+          f"data snapshot {snapshot}). Headline DSR counts {n_trials} Phase 2 trial(s); "
+          f"dsr_all_trials counts all {n_all} logged trials, including the retired "
+          "exploratory ones.")  # fmt: skip
     if run.active:
         print(f"MLflow run {run.run_id} ({resolve_uri(cfg)})")
     if args.json:
@@ -189,33 +213,37 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
 
 
 def cmd_holdout(args: argparse.Namespace) -> int:
-    from trader.evaluate import score_holdout
+    from trader.evaluate import holdout_dataset, score_holdout
 
     cfg = _config(args)
     bars, context = _load(cfg, args)
-    cash = _cash(cfg, args, bars)
+    end = pd.Timestamp(load_prereg().holdout_end) + pd.Timedelta(days=1)
+    bars = before_holdout(bars, end)
+    cash = _cash(cfg, args, bars, end=end)
     bench = bars.get(cfg.benchmark) if cfg.benchmark else None
-    for t in cfg.tickers:
-        ds = make_dataset(t, bars, cfg, context)
-        rec = score_holdout(
-            ds,
-            cfg,
-            bench if t != cfg.benchmark else None,
-            force=args.force,
-            data_snapshot=_snapshot(bars, cash),
-            cash=cash,
-        )
-        print(json.dumps(rec, indent=2, default=str))
+    datasets = {t: holdout_dataset(t, bars, cfg, context) for t in cfg.tickers}
+    rec = score_holdout(
+        datasets,
+        cfg,
+        bench,
+        force=args.force,
+        data_snapshot=_snapshot(bars, cash),
+        cash=cash,
+    )
+    print(json.dumps(rec, indent=2, default=str))
     return 0
 
 
 def cmd_train(args: argparse.Namespace) -> int:
-    from trader.evaluate import train_and_save
+    from trader.evaluate import holdout_dataset, research_dataset, train_and_save
 
     cfg = _config(args)
     bars, context = _load(cfg, args)
     for t in cfg.tickers:
-        ds = make_dataset(t, bars, cfg, context)
+        if args.include_holdout:
+            ds = holdout_dataset(t, bars, cfg, context)
+        else:
+            ds = research_dataset(t, bars, cfg, context)
         print("saved", train_and_save(ds, cfg, include_holdout=args.include_holdout))
     return 0
 
@@ -241,6 +269,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp = common(sub.add_parser("evaluate", help="purged walk-forward on the development period"))
     sp.add_argument("--model", help="override model.name")
     sp.add_argument("--json", help="also write full results to this JSON file")
+    sp.add_argument(
+        "--phase2",
+        action="store_true",
+        help="log this run as a Phase 2 panel trial (counts towards the headline DSR)",
+    )
     sp.set_defaults(func=cmd_evaluate)
     sp = common(sub.add_parser("holdout", help="score the locked holdout ONCE per config"))
     sp.add_argument("--model", help="override model.name")
