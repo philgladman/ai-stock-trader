@@ -154,7 +154,7 @@ class BacktestConfig(_Strict):
 
 class ModelConfig(_Strict):
     name: str = "hgb"
-    params: dict[str, Any] = Field(default_factory=dict)
+    params: dict[str, Any] = Field(default_factory=dict, repr=False)
     random_state: int = 42
 
 

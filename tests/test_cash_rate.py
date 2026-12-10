@@ -9,6 +9,7 @@ import pytest
 import trader.data.rates as rates
 from tests.conftest import nyse_sessions
 from trader.data.rates import (
+    CashRate,
     cash_returns,
     crosscheck,
     discount_to_bey,
@@ -63,6 +64,42 @@ def test_bond_market_holiday_reuses_last_rate():
     assert r.loc["2024-01-05"] == pytest.approx(discount_to_bey(5.21) / 365)  # Jan 4 <- Jan 3
 
 
+@pytest.mark.parametrize("obs", [0, 2])
+def test_cash_returns_reject_stale_or_not_yet_published_rates(obs):
+    idx = nyse_sessions("2024-01-02", 5)
+    rate = pd.Series(5.0, index=idx[[obs]])
+    with pytest.raises(ValueError, match="cash"):
+        cash_returns(rate, idx, max_ffill=1)
+
+
+def test_cash_staleness_counts_sessions_before_the_window():
+    idx = nyse_sessions("2024-01-02", 5)
+    observations = pd.Series(5.0, index=idx[1:])
+    stale = pd.concat([pd.Series(2.0, index=[pd.Timestamp("2023-12-28")]), observations])
+    with pytest.raises(ValueError, match="cash"):
+        cash_returns(stale, idx, max_ffill=1)
+
+    recent = pd.concat([pd.Series(2.0, index=[pd.Timestamp("2023-12-29")]), observations])
+    assert cash_returns(recent, idx, max_ffill=1).iloc[1] == pytest.approx(
+        discount_to_bey(2.0) / 365
+    )
+
+
+def test_cash_returns_do_not_require_a_rate_after_the_last_relevant_observation():
+    idx = nyse_sessions("2024-01-02", 5)
+    rate = pd.Series(5.0, index=idx[:-1])
+    returns = cash_returns(rate, idx, max_ffill=0)
+    assert returns.iloc[0] == 0.0
+    assert returns.iloc[-1] == pytest.approx(3 * discount_to_bey(5.0) / 365)
+
+
+def test_cash_rate_does_not_invent_returns_for_missing_dates():
+    idx = nyse_sessions("2024-01-02", 5)
+    cash = CashRate(pd.Series(0.01, index=idx.delete(2)), "fixture:DTB3")
+    with pytest.raises(ValueError, match="cash"):
+        cash.on(idx)
+
+
 def test_crosscheck_flags_gaps_over_tolerance():
     idx = nyse_sessions("2024-01-02", 4)
     a = pd.Series([5.00, 5.00, 5.00, 5.00], index=idx)
@@ -98,3 +135,15 @@ def test_fred_failure_uses_cache_then_irx(tmp_path, monkeypatch):
     assert cr.source == "fred:DTB3" and cr.crosscheck is not None
     with pytest.raises(FileNotFoundError):
         load_cash_rate(idx, tmp_path / "empty")
+
+
+def test_incomplete_dtb3_uses_only_a_full_coverage_fallback(tmp_path):
+    idx = nyse_sessions("2024-01-02", 5)
+    write_rate(rates.fred_cache_path(tmp_path), pd.Series(5.0, index=idx[2:]), "fred")
+    irx = pd.Series(4.0, index=idx[:-1])
+    cash = load_cash_rate(idx, tmp_path, offline=True, irx=irx, max_ffill=0)
+    assert cash.source == "yahoo:^IRX"
+    assert cash.returns.iloc[-1] == pytest.approx(3 * discount_to_bey(4.0) / 365)
+
+    with pytest.raises(ValueError, match="cash"):
+        load_cash_rate(idx, tmp_path, offline=True, irx=irx.iloc[1:], max_ffill=0)

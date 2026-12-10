@@ -24,7 +24,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from trader.data.calendar import align_to_calendar
+from trader.data.calendar import _calendar, align_to_calendar
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +49,7 @@ def cash_returns(
     sessions: pd.DatetimeIndex,
     max_ffill: int = 5,
     discount_basis: bool = True,
+    calendar: str = "XNYS",
 ) -> pd.Series:
     """Per-session simple return on cash for the period ending at each session.
 
@@ -56,21 +57,47 @@ def cash_returns(
     as of each session (bond-market holidays reuse the last value for at most
     ``max_ffill`` sessions), converted to a bond-equivalent yield, lagged one
     session and accrued over the calendar days between sessions. The first
-    session has no prior period and returns 0.
+    session has no prior period and returns 0. Every later period must have a
+    usable lagged observation.
     """
     sessions = pd.DatetimeIndex(sessions)
-    rate = rate_pct.dropna().astype(float)
-    aligned = align_to_calendar(rate, sessions, max_ffill)
-    if aligned.isna().all():
-        raise ValueError("cash rate series does not cover any of the sessions")
-    stale = int(aligned.isna().sum())
-    if stale:
-        log.warning("cash rate missing or stale on %d sessions; earning 0 there", stale)
+    if len(sessions) < 2:
+        return pd.Series(0.0, index=sessions, name="cash_return")
+    aligned = _align_rate(rate_pct, sessions, max_ffill, calendar)
     bey = discount_to_bey(aligned) if discount_basis else aligned / 100.0
     lagged = pd.Series(bey, index=sessions).shift(1)  # rate known at t-1 for (t-1, t]
     days = pd.Series(sessions, index=sessions).diff().dt.days
-    out = (lagged * days / 365.0).fillna(0.0)
-    return out.rename("cash_return")
+    return _require_coverage(lagged * days / 365.0).rename("cash_return")
+
+
+def _align_rate(
+    rate_pct: pd.Series, sessions: pd.DatetimeIndex, max_ffill: int, calendar: str
+) -> pd.Series:
+    rate = rate_pct.astype(float)
+    rate = rate.loc[np.isfinite(rate)]
+    if rate.empty or sessions.empty:
+        return pd.Series(float("nan"), index=sessions)
+    # Without pre-roll, any observation before the evaluation grid looks just
+    # one session old at its start, even if it was published months earlier.
+    market = pd.DatetimeIndex(_calendar(calendar).sessions).tz_localize(None)
+    start = max(0, int(market.searchsorted(sessions[0])) - max_ffill)
+    end = int(market.searchsorted(sessions[-1], side="right"))
+    grid = market[start:end].union(sessions).sort_values()
+    return align_to_calendar(rate, grid, max_ffill).reindex(sessions)
+
+
+def _require_coverage(returns: pd.Series) -> pd.Series:
+    missing = ~np.isfinite(returns.iloc[1:])
+    if missing.any():
+        first_gap = pd.Timestamp(missing[missing].index[0]).date()
+        raise ValueError(
+            f"missing or stale lagged cash rate on {int(missing.sum())} sessions "
+            f"(first: {first_gap})"
+        )
+    if len(returns) and not np.isfinite(returns.iloc[0]):
+        returns = returns.copy()
+        returns.iloc[0] = 0.0  # no accrual before the first ledger session
+    return returns
 
 
 def crosscheck(
@@ -79,10 +106,11 @@ def crosscheck(
     sessions: pd.DatetimeIndex,
     tolerance_bps: float = 10.0,
     max_ffill: int = 5,
+    calendar: str = "XNYS",
 ) -> dict[str, Any]:
     """Compare two discount-basis rate series on ``sessions``; flag gaps over tolerance."""
-    a = align_to_calendar(primary_pct.dropna().astype(float), sessions, max_ffill)
-    b = align_to_calendar(other_pct.dropna().astype(float), sessions, max_ffill)
+    a = _align_rate(primary_pct, sessions, max_ffill, calendar)
+    b = _align_rate(other_pct, sessions, max_ffill, calendar)
     both = pd.concat([a, b], axis=1, keys=["a", "b"]).dropna()
     if both.empty:
         return {"n_compared": 0, "n_over_tolerance": 0, "max_abs_diff_bps": float("nan")}
@@ -173,8 +201,8 @@ class CashRate:
     crosscheck: dict[str, Any] | None = None
 
     def on(self, index: pd.Index) -> pd.Series:
-        """Cash returns for ``index`` (sessions not covered earn 0)."""
-        return self.returns.reindex(pd.DatetimeIndex(index)).fillna(0.0)
+        """Cash returns for ``index``, requiring coverage after the first session."""
+        return _require_coverage(self.returns.reindex(pd.DatetimeIndex(index)))
 
     @property
     def content_hash(self) -> str:
@@ -196,27 +224,24 @@ def load_cash_rate(
     irx: pd.Series | None = None,
     tolerance_bps: float = 10.0,
     max_ffill: int = 5,
+    calendar: str = "XNYS",
 ) -> CashRate:
     """DTB3 cash returns on ``sessions``, cached under ``<cache_dir>/fred/``.
 
     Online, the series is refreshed (FRED revises little, but appends daily).
-    If FRED fails, the cache is used; with no cache, ``irx`` (Yahoo ^IRX close,
-    percent) is the fallback. ``irx`` is also the cross-check when given.
+    An unavailable or incomplete FRED response falls back to the cache, then
+    to ``irx`` (Yahoo ^IRX close, percent) for exploratory research when fully
+    covered. ``irx`` is also the cross-check when given.
     """
     path = fred_cache_path(cache_dir)
-    rate: pd.Series | None = None
-    meta: dict[str, Any] = {}
-    if not offline and (refresh or not path.exists()):
-        try:
-            rate = download_fred(DTB3)
-            meta = write_rate(path, rate, "fred")
-        except Exception as exc:  # network or format failure
-            log.warning("FRED %s download failed (%s); trying the cache", DTB3, exc)
-    if rate is None and path.exists():
-        rate, meta = read_rate(path)
-    if rate is not None:
+    failure: ValueError | None = None
+
+    def fred_cash(rate: pd.Series, meta: dict[str, Any]) -> CashRate:
+        returns = cash_returns(rate, sessions, max_ffill, calendar=calendar)
         check = (
-            crosscheck(rate, irx, sessions, tolerance_bps, max_ffill) if irx is not None else None
+            crosscheck(rate, irx, sessions, tolerance_bps, max_ffill, calendar)
+            if irx is not None and irx.notna().any()
+            else None
         )
         if check and check["n_over_tolerance"]:
             log.warning(
@@ -226,11 +251,34 @@ def load_cash_rate(
                 check["n_compared"],
                 check["max_abs_diff_bps"],
             )
-        returns = cash_returns(rate, sessions, max_ffill)
         return CashRate(returns, "fred:DTB3", meta, check)
+
+    if not offline and (refresh or not path.exists()):
+        try:
+            rate = download_fred(DTB3)
+        except Exception as exc:  # network or format failure
+            log.warning("FRED %s download failed (%s); trying the cache", DTB3, type(exc).__name__)
+        else:
+            try:
+                fresh = fred_cash(rate, {})
+            except ValueError as exc:
+                failure = exc
+                log.warning("FRED %s download has insufficient coverage; trying the cache", DTB3)
+            else:
+                fresh.meta = write_rate(path, rate, "fred")
+                return fresh
+    if path.exists():
+        rate, meta = read_rate(path)
+        try:
+            return fred_cash(rate, meta)
+        except ValueError as exc:
+            failure = exc
     if irx is not None:
-        log.warning("no DTB3 available; falling back to Yahoo ^IRX for the cash rate")
-        return CashRate(cash_returns(irx, sessions, max_ffill), "yahoo:^IRX", {})
+        returns = cash_returns(irx, sessions, max_ffill, calendar=calendar)
+        log.warning("no covered DTB3 rate; using Yahoo ^IRX for exploratory cash returns")
+        return CashRate(returns, "yahoo:^IRX", {})
+    if failure is not None:
+        raise failure
     raise FileNotFoundError(
         f"no cash rate: FRED {DTB3} unavailable, no cache at {path}, and no ^IRX fallback"
     )

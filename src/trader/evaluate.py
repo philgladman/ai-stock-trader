@@ -123,11 +123,10 @@ def score_window(
     m.update({f"bh_{k}": bh_perf[k] for k in ("total_return", "sharpe", "max_drawdown")})
     m["excess_vs_bh"] = perf["total_return"] - bh_perf["total_return"]
 
-    if benchmark_bars is not None:
-        bb = benchmark_bars.reindex(bars.index).dropna(subset=["open", "close"])
-        if len(bb) > 1:
-            m["bench_total_return"] = buy_and_hold(bb, costs, bt.initial_cash).total_return
-            m["excess_vs_bench"] = perf["total_return"] - m["bench_total_return"]
+    bb = _benchmark_window(benchmark_bars, bars.index)
+    if bb is not None:
+        m["bench_total_return"] = buy_and_hold(bb, costs, bt.initial_cash).total_return
+        m["excess_vs_bench"] = perf["total_return"] - m["bench_total_return"]
 
     m["buy_rate"] = float((pred == BUY).mean())
 
@@ -147,6 +146,17 @@ def _sharpe(res: LedgerResult) -> float:
     return sharpe_of_returns(res.excess_returns)
 
 
+def _benchmark_window(benchmark_bars: pd.DataFrame | None, index: pd.Index) -> pd.DataFrame | None:
+    if benchmark_bars is None or len(index) < 2:
+        return None
+    aligned = benchmark_bars.reindex(index)
+    tradable = tradable_mask(aligned)
+    if not tradable[0] or not tradable[-1]:
+        log.warning("benchmark unavailable: missing a bar at the evaluation boundary")
+        return None
+    return aligned
+
+
 def continuous_report(
     bars: pd.DataFrame,
     signals: pd.Series,
@@ -163,6 +173,7 @@ def continuous_report(
     bt = cfg.backtest
     costs = _costs(cfg)
     n = len(bars)
+    _require_cash(cfg, cash)
     rf = _cash_for(cash, bars.index)
     trad = tradable_mask(bars)
     events: list[dict] = []
@@ -171,7 +182,7 @@ def continuous_report(
     )
     kw: dict[str, Any] = {"initial_cash": bt.initial_cash}
     strat = run_ledger(bars, plan, costs, rf, position_fraction=bt.position_fraction, **kw)
-    strat.events = events
+    strat.events = sorted(events + strat.events, key=lambda event: event["date"])
     bh = run_ledger(bars, buy_and_hold_plan(n, trad), costs, rf, **kw)
     cash_only = run_ledger(bars, [], costs, rf, **kw)
 
@@ -192,6 +203,9 @@ def continuous_report(
         "missing_session_policy": "skip entry / carry exit to next open",
         "entries_skipped": sum(e["event"] == "entry_skipped" for e in events),
         "exits_carried": sum(e["event"] == "exit_carried" for e in events),
+        "terminal_shares": strat.terminal_shares,
+        "entries_filled": strat.entries_filled,
+        "exits_filled": strat.exits_filled,
         "execution_prices": strat.basis,
         "dividends_received": strat.dividends_received,
         **_block("oos_strat", strat),
@@ -211,21 +225,26 @@ def continuous_report(
             else float("nan")
         ),
     }
-    if benchmark_bars is not None:
-        bb = benchmark_bars.reindex(bars.index)
-        if bb[["open", "close"]].isna().any().any():
-            log.warning("benchmark has %d missing sessions; dropped", int(bb["close"].isna().sum()))
-            bb = bb.dropna(subset=["open", "close"])
-        if len(bb) > 1:
-            spy = run_ledger(bb, buy_and_hold_plan(len(bb)), costs, _cash_for(cash, bb.index), **kw)
-            m.update(
-                {
-                    "oos_bench_total_return": spy.total_return,
-                    "oos_bench_cagr": cagr(spy.equity),
-                    "oos_bench_sharpe": _sharpe(spy),
-                    "excess_vs_bench": strat.total_return - spy.total_return,
-                }
-            )
+    bb = _benchmark_window(benchmark_bars, bars.index)
+    m["benchmark_available"] = bb is not None
+    if bb is not None:
+        spy = run_ledger(bb, buy_and_hold_plan(n, tradable_mask(bb)), costs, rf, **kw)
+        m.update(
+            {
+                "oos_bench_total_return": spy.total_return,
+                "oos_bench_cagr": cagr(spy.equity),
+                "oos_bench_sharpe": _sharpe(spy),
+                "excess_vs_bench": strat.total_return - spy.total_return,
+            }
+        )
+    elif benchmark_bars is not None:
+        for metric in (
+            "oos_bench_total_return",
+            "oos_bench_cagr",
+            "oos_bench_sharpe",
+            "excess_vs_bench",
+        ):
+            m[metric] = float("nan")
     if bt.n_random > 0 and plan:
         rp = random_portfolio_test(
             bars,
@@ -246,6 +265,7 @@ def continuous_report(
                 "random_mean_return": rp["mean_total_return"],
                 "excess_vs_random": strat.total_return - rp["mean_total_return"],
                 "random_draws": int(rp["n_draws"]),
+                "random_requested": bt.n_random,
             }
         )
     if cash is not None:

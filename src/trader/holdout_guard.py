@@ -15,7 +15,6 @@ ledger ``<repo>/ledgers/holdout_log.jsonl``:
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 from collections.abc import Iterator
@@ -93,6 +92,8 @@ def claim_holdout(
     experiment: str, manifest: dict[str, Any], force: bool = False, path: Path | None = None
 ) -> Iterator[dict[str, Any]]:
     """Claim the pinned holdout before scoring; yields the claim record."""
+    import fcntl
+
     log_path = path or holdout_log_path()
     log_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = log_path.with_suffix(".lock")

@@ -3,7 +3,7 @@
 Used for every config dump (MLflow ``config.json``, trial records), every printed
 tracking URI and every JSON record the CLI prints (audit R5).
 
-* :func:`redact_uri` drops the password from ``scheme://user:password@host`` and
+* :func:`redact_uri` masks the userinfo in ``scheme://user:password@host`` and
   masks credential-looking query parameters (``token``, ``password``, ``sig`` ...).
 * :func:`redact` walks dicts and lists: values under secret-looking keys become
   ``"***"``, and every string that looks like a URI goes through :func:`redact_uri`.
@@ -25,37 +25,53 @@ _SECRET_KEY = re.compile(
     re.IGNORECASE,
 )
 _URI = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://")
-# A URI with userinfo embedded anywhere in free text.
-_USERINFO_IN_TEXT = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)([^/\s@:]+):([^/\s@]+)@")
+_URI_IN_TEXT = re.compile(r"""[A-Za-z][A-Za-z0-9+.\-]*://[^\s<>"']+""")
 
 
 def is_secret_key(name: str) -> bool:
     return bool(_SECRET_KEY.search(name))
 
 
+def _redact_parameters(text: str) -> str:
+    pairs = parse_qsl(text, keep_blank_values=True)
+    if not any(is_secret_key(key) for key, _ in pairs):
+        return text
+    return urlencode(
+        [(key, MASK if is_secret_key(key) else value) for key, value in pairs], safe="*"
+    )
+
+
 def redact_uri(uri: str) -> str:
-    """``scheme://user:pass@host/path?token=x`` -> ``scheme://user:***@host/path?token=***``."""
+    """Mask URL userinfo and sensitive query values."""
     if not _URI.match(uri):
-        return _USERINFO_IN_TEXT.sub(lambda m: f"{m.group(1)}{m.group(2)}:{MASK}@", uri)
+        return redact_text(uri)
     try:
         parts = urlsplit(uri)
     except ValueError:
         return MASK
     netloc = parts.netloc
     if "@" in netloc:
-        userinfo, host = netloc.rsplit("@", 1)
-        user = userinfo.split(":", 1)[0]
-        netloc = f"{user}:{MASK}@{host}" if user else f"{MASK}@{host}"
-    query = parts.query
-    if query:
-        pairs = parse_qsl(query, keep_blank_values=True)
-        query = urlencode([(k, MASK if is_secret_key(k) else v) for k, v in pairs], safe="*")
-    return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+        netloc = f"{MASK}@{netloc.rsplit('@', 1)[1]}"
+    return urlunsplit(
+        (
+            parts.scheme,
+            netloc,
+            parts.path,
+            _redact_parameters(parts.query),
+            _redact_parameters(parts.fragment),
+        )
+    )
 
 
 def redact_text(text: str) -> str:
     """Redact credentials in URIs embedded in free text (log lines, messages)."""
-    return _USERINFO_IN_TEXT.sub(lambda m: f"{m.group(1)}{m.group(2)}:{MASK}@", text)
+
+    def redact_match(match: re.Match[str]) -> str:
+        text_uri = match.group(0)
+        uri = text_uri.rstrip(".,;:)]}")
+        return redact_uri(uri) + text_uri[len(uri) :]
+
+    return _URI_IN_TEXT.sub(redact_match, text)
 
 
 def redact(obj: Any) -> Any:
@@ -70,5 +86,5 @@ def redact(obj: Any) -> Any:
     if isinstance(obj, list | tuple):
         return type(obj)(redact(v) for v in obj)
     if isinstance(obj, str):
-        return redact_uri(obj) if _URI.match(obj) else redact_text(obj)
+        return redact_text(obj)
     return obj

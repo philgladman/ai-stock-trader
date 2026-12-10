@@ -7,8 +7,8 @@ Timing rules (the core of "no look-ahead" in execution):
   commission). A signal on the last bar is never filled.
 * Time exit: a position entered at open e is sold at open e+horizon, which is
   exactly the holding period the label measures.
-* At the end of the window any open position is valued and sold at the last
-  close, net of costs, so results include the cost of exiting.
+* At the end of the window an open position is sold at the final close, net of
+  costs, only if that session has a tradable bar. Otherwise it remains open.
 * Rows are sessions: an entry due on a session without a bar is skipped and an
   exit is carried to the next bar (``trader.backtest.ledger``).
 """
@@ -67,7 +67,7 @@ def buy_and_hold(
     bars: pd.DataFrame, costs: Costs, initial_cash: float = 10_000.0
 ) -> BacktestResult:
     """Benchmark with the same timing as the strategy: decide at the first close,
-    buy at the next open with a bar, sell at the last close, paying the same costs."""
+    buy at the next open with a bar, and sell at a tradable final close."""
     plan = buy_and_hold_plan(len(bars), tradable_mask(bars))
     res = run_ledger(bars, plan, costs, initial_cash=initial_cash)
     return BacktestResult(equity=res.equity, exposure=res.exposure, trades=res.trades)

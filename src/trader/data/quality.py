@@ -31,7 +31,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from trader.data.prices import adjusted_from_raw, has_raw
+from trader.data.prices import RAW_PRICE, adjusted_from_raw, corporate_actions, has_raw
 
 PRICE_COLUMNS = ["open", "high", "low", "close"]
 # Yahoo yield indices (13-week, 5-, 10-, 30-year): values are rates, not prices.
@@ -160,9 +160,17 @@ def clean_bars(
     if ticker not in RATE_TICKERS:
         nonpos = (bars[PRICE_COLUMNS] <= 0).any(axis=1) & keep
         if nonpos.any():
-            report.dropped["non_positive"] = _dates(idx[nonpos.to_numpy()])
-            keep &= ~nonpos
+            retained = nonpos & corporate_actions(bars)
+            dropped = nonpos & ~retained
+            if dropped.any():
+                report.dropped["non_positive"] = _dates(idx[dropped.to_numpy()])
+                keep &= ~dropped
+            if retained.any():
+                bars = bars.copy()
+                cols = [c for c in [*PRICE_COLUMNS, *RAW_PRICE, "volume"] if c in bars]
+                bars.loc[retained, cols] = np.nan
+                report.flagged["actions_without_prices"] = _dates(idx[retained.to_numpy()])
     out = bars.loc[keep.to_numpy()]
-    report.flagged = flag_bars(out, ticker)
+    report.flagged.update(flag_bars(out, ticker))
     report.rows_out = len(out)
     return out, report

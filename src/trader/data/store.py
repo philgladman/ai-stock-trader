@@ -31,13 +31,14 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from trader import __version__
 from trader.config import DataConfig
-from trader.data.prices import RAW_COLUMNS, has_raw
+from trader.data.prices import RAW_COLUMNS, corporate_actions, has_raw
 from trader.data.quality import QualityReport, clean_bars, last_closed_session
 from trader.data.snapshots import bars_hash, snapshot_hash, store_object
 
@@ -120,8 +121,15 @@ def validate_bars(bars: pd.DataFrame, ticker: str = "?") -> pd.DataFrame:
     out.index = idx.normalize()
     out.index.name = "date"
     out = out[~out.index.duplicated(keep="last")].sort_index()
-    out = out.dropna(subset=["open", "close"])
-    return out
+    usable = _price_rows(out)
+    actions_only = ~usable & corporate_actions(out)
+    out.loc[actions_only, [c for c in cols if c not in ("dividend", "split")]] = np.nan
+    return out.loc[usable | actions_only]
+
+
+def _price_rows(bars: pd.DataFrame) -> pd.Series:
+    prices = bars[["open", "close"]].to_numpy(dtype=float)
+    return pd.Series(np.isfinite(prices).all(axis=1), index=bars.index)
 
 
 # Cache directory per source. Alpaca's free feed is IEX only (a small share of
@@ -238,6 +246,13 @@ def _expected_last(end: pd.Timestamp, calendar: str) -> pd.Timestamp:
     return s.tz_localize(None) if s.tz is not None else s
 
 
+def _expected_first(start: pd.Timestamp, calendar: str) -> pd.Timestamp:
+    from trader.data.calendar import _calendar
+
+    s = pd.Timestamp(_calendar(calendar).date_to_session(start.normalize(), direction="next"))
+    return s.tz_localize(None) if s.tz is not None else s
+
+
 # --------------------------------------------------------------------------- download
 
 
@@ -260,7 +275,12 @@ def download(
     tickers: Iterable[str], cfg: DataConfig, trading_mode: str = "paper"
 ) -> dict[str, pd.DataFrame]:
     """Raw one-shot download (no cache, no retry). Prefer ``load_bars``."""
-    return _source_fetch(cfg, trading_mode)(list(dict.fromkeys(tickers)), cfg.start, cfg.end)
+    start, end = requested_range(cfg, pd.Timestamp.now(tz="America/New_York"))
+    anchored_start = start.date() if start is not None and (cfg.start or cfg.end) else None
+    exclusive_end = (end + pd.Timedelta(days=1)).date() if end is not None else None
+    return _source_fetch(cfg, trading_mode)(
+        list(dict.fromkeys(tickers)), anchored_start, exclusive_end
+    )
 
 
 def fetch_batched(
@@ -284,7 +304,7 @@ def fetch_batched(
             try:
                 return fetch(batch)
             except Exception as exc:  # network/vendor errors are retried
-                err = f"{type(exc).__name__}: {exc}"
+                err = type(exc).__name__
                 if i + 1 < retries:
                     wait = backoff * 2**i
                     log.warning("fetch %s failed (%s); retry in %.1fs", batch, err, wait)
@@ -323,9 +343,10 @@ def _overlap_matches(old: pd.DataFrame, new: pd.DataFrame) -> bool:
     common = old.index.intersection(new.index)
     if len(common) == 0:
         return False
-    a = old.loc[common, ["open", "close"]].to_numpy()
-    b = new.loc[common, ["open", "close"]].to_numpy()
-    return bool((abs(a - b) <= OVERLAP_RTOL * abs(a)).all())
+    cols = ["open", "close"] + (RAW_COLUMNS if has_raw(old) and has_raw(new) else [])
+    a = old.loc[common, cols].to_numpy()
+    b = new.loc[common, cols].to_numpy()
+    return bool(np.allclose(a, b, rtol=OVERLAP_RTOL, atol=0.0, equal_nan=True))
 
 
 # --------------------------------------------------------------------------- load
@@ -365,10 +386,23 @@ def load_bars_report(
     start, end = requested_range(cfg, now)
     closed = last_closed_session(now, cfg.calendar)
     target = min(_expected_last(end, cfg.calendar), closed) if end is not None else closed
+    bounded_start = (cfg.start is not None or end is not None) and start is not None
+    first = _expected_first(start, cfg.calendar) if bounded_start and start is not None else None
+    if first is not None and first > target:
+        raise RangeMismatchError("no closed sessions inside the requested range")
     fetch_end = (target + pd.Timedelta(days=1)).date()  # vendors treat end as exclusive
+
+    def coverage(bars: pd.DataFrame, meta: dict[str, Any]) -> tuple[bool, bool]:
+        prices = bars.loc[_price_rows(bars)]
+        if prices.empty:
+            return False, False
+        start_ok = _covers_start(meta, prices, start) if first is None else first in prices.index
+        end_ok = target in prices.index if end is not None else prices.index[-1] >= target
+        return start_ok, end_ok
 
     out: dict[str, pd.DataFrame] = {}
     cached: dict[str, pd.DataFrame] = {}
+    cache_coverage: dict[str, tuple[bool, bool]] = {}
     full: list[str] = []
     incremental: dict[str, pd.Timestamp] = {}
     mismatched: dict[str, str] = {}
@@ -381,6 +415,8 @@ def load_bars_report(
         as_of = pd.Timestamp(bf.meta["downloaded_at"]) if bf.meta.get("downloaded_at") else None
         bars, q = clean_bars(validate_bars(bf.bars, t), t, as_of, cfg.calendar)
         cached[t] = bars
+        start_ok, end_ok = coverage(bars, bf.meta)
+        cache_coverage[t] = (start_ok, end_ok)
         report.quality[t] = q
         if refresh:
             full.append(t)
@@ -394,17 +430,14 @@ def load_bars_report(
                 f"{t}: cache has no raw prices (written by an older version); "
                 "execution falls back to adjusted prices until `trader download`"
             )
-        start_ok = _covers_start(bf.meta, bars, start)
-        end_ok = len(bars) > 0 and bars.index[-1] >= target
         if start_ok and end_ok:
             out[t] = bars
             report.status[t] = "cache"
         elif offline:
             if not start_ok:
-                first = bf.meta.get("requested_start") or (
-                    _iso(bars.index[0]) if len(bars) else None
-                )
-                mismatched[t] = f"cache starts {first}, requested {_iso(start) or 'max'}"
+                prices = bars.loc[_price_rows(bars)]
+                actual_start = _iso(prices.index[0]) if len(prices) else None
+                mismatched[t] = f"cache starts {actual_start}, requested {_iso(start) or 'max'}"
             elif end is not None:
                 last = _iso(bars.index[-1]) if len(bars) else None
                 mismatched[t] = f"cache ends {last}, requested through {_iso(target)}"
@@ -434,8 +467,15 @@ def load_bars_report(
 
     def save(t: str, raw: pd.DataFrame, status: str) -> None:
         bars, q = clean_bars(validate_bars(raw, t), t, now, cfg.calendar)
-        if bars.empty:
+        if not _price_rows(bars).any():
             report.failures[t] = "no usable bars after quality checks"
+            return
+        start_ok, end_ok = coverage(bars, {"requested_start": _iso(start)})
+        if (first is not None and not start_ok) or (end is not None and not end_ok):
+            report.failures[t] = (
+                f"download does not cover requested range {_iso(start) or 'max'} "
+                f"through {_iso(target)}"
+            )
             return
         write_bars(
             cache_path(cfg.cache_dir, cfg.source, t),
@@ -460,8 +500,8 @@ def load_bars_report(
         report.failures.update(failures)
         return frames
 
-    # full downloads: explicit start, or the configured period (start=None)
-    full_start = cfg.start if cfg.start is not None else None
+    # An end-only finite period is anchored to the requested end, not today.
+    full_start = start.date() if bounded_start and start is not None else None
     for t, raw in run(full, full_start).items():
         save(t, raw, "full")
     # incremental updates, grouped by the date they resume from
@@ -486,7 +526,8 @@ def load_bars_report(
         if t in out:
             continue
         why = report.failures.get(t, "not downloaded")
-        if t in cached and not refresh and len(cached[t]):
+        start_ok, end_ok = cache_coverage.get(t, (False, False))
+        if t in cached and not refresh and start_ok and (end is None or end_ok):
             out[t] = cached[t]
             report.status[t] = "stale"
             report.warnings.append(f"{t}: update failed ({why}); using cached bars")
@@ -497,7 +538,7 @@ def load_bars_report(
     if hard:
         raise DownloadError(hard)
     if cfg.start is not None or cfg.end is not None:
-        lo = pd.Timestamp(cfg.start) if cfg.start is not None else None
+        lo = start
         hi = pd.Timestamp(cfg.end) if cfg.end is not None else None
         out = {t: b.loc[lo:hi] for t, b in out.items()}
     return {t: out[t] for t in tickers}, report

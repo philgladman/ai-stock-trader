@@ -223,6 +223,27 @@ def test_train_include_holdout_is_refused_even_with_a_completed_claim(tmp_path, 
     assert not cfg.artifacts_dir.exists()
 
 
+@pytest.mark.parametrize("crossing", ["fit date", "label end"])
+def test_train_refuses_dataset_bounds_that_would_reach_the_holdout(
+    tmp_path, universe, pinned_in_sample, crossing
+):
+    cfg = _cfg(tmp_path)
+    ds = make_dataset("AAA", universe, cfg, cfg.features.context)
+    if crossing == "fit date":
+        ds.bounds = (len(ds.X), len(ds.X))
+    else:
+        dev_end = ds.X.index.searchsorted(pd.Timestamp("2017-12-29"), side="right")
+        decision = ds.X.index.searchsorted(pd.Timestamp("2017-12-01"))
+        assert ds.has_label[decision]
+        ds.label_end[decision] = ds.X.index.searchsorted(pd.Timestamp("2018-02-12"))
+        ds.bounds = (dev_end, len(ds.X))
+
+    with pytest.raises(FrozenCandidateRequiredError, match="pinned development period"):
+        train_and_save(ds, cfg)
+
+    assert not cfg.artifacts_dir.exists()
+
+
 @pytest.mark.parametrize(
     "args",
     [

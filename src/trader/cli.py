@@ -80,7 +80,7 @@ def _cash(
         try:
             irx = load_bars([IRX], cfg.data, offline=args.offline)[IRX]["close"]
         except Exception as exc:
-            logging.getLogger(__name__).warning("no ^IRX cross-check: %s", exc)
+            logging.getLogger(__name__).warning("no ^IRX cross-check: %s", type(exc).__name__)
     return load_cash_rate(
         sessions(first, last, cfg.data.calendar),
         cfg.data.cache_dir,
@@ -88,6 +88,7 @@ def _cash(
         irx=irx,
         tolerance_bps=cfg.backtest.cash_crosscheck_bps,
         max_ffill=cfg.data.max_ffill_days,
+        calendar=cfg.data.calendar,
     )
 
 
@@ -135,7 +136,9 @@ def _fmt(df: pd.DataFrame, pct_cols: list[str]) -> str:
         if c in out:
             out[c] = out[c].map(lambda v: f"{v * 100:+.2f}%" if pd.notna(v) else "n/a")
     if "random_p_value" in out:  # resolves to 1/(n+1); two decimals would print 0.00
-        out["random_p_value"] = out["random_p_value"].map(lambda v: f"{v:.3f}")
+        out["random_p_value"] = out["random_p_value"].map(
+            lambda v: f"{v:.3f}" if pd.notna(v) else "n/a"
+        )
     return out.to_string(index=False, float_format=lambda v: f"{v:.2f}")
 
 
@@ -234,7 +237,10 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
                                                        "exposure", "hit", "percentile"))]  # fmt: skip
         print(_fmt(summary[cols], pct))
         print()
-    print("Sharpe is net of costs and in excess of cash. Per-fold numbers are diagnostics only.")
+    print(
+        "Headline Sharpe is net of costs and in excess of cash. "
+        "Per-fold diagnostics use zero cash yield."
+    )
     if "execution_prices" in summary:
         basis = ", ".join(
             f"{r['ticker']}={r['execution_prices']}" for r in summary.to_dict("records")
@@ -245,9 +251,16 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
             f"{int(summary['entries_skipped'].sum())} entries skipped, "
             f"{int(summary['exits_carried'].sum())} exits carried to the next open."
         )
-    if "random_draws" in summary:
-        print(f"Random portfolios: {int(first['random_draws'])} draws matched on exposure and "
-              f"turnover (seed {cfg.backtest.seed}); p = (1 + draws >= candidate) / (n + 1).")  # fmt: skip
+        unresolved = int((summary["terminal_shares"] > 0).sum())
+        if unresolved:
+            print(f"{unresolved} ticker(s) have positions still open at the final session.")
+    for row in summary.to_dict("records"):
+        if pd.notna(row.get("random_draws")):
+            print(
+                f"{row['ticker']} random portfolios: {int(row['random_draws'])}/"
+                f"{int(row['random_requested'])} finite matched draws "
+                f"(seed {cfg.backtest.seed})."
+            )
     if "cash_crosscheck_over_tol" in summary:
         print(f"Cash cross-check vs ^IRX: {int(first['cash_crosscheck_over_tol'])} sessions over "
               f"{cfg.backtest.cash_crosscheck_bps:g} bps (max {first['cash_crosscheck_max_bps']:.1f} bps).")  # fmt: skip

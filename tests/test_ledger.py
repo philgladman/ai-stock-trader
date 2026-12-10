@@ -21,7 +21,9 @@ from trader.backtest.ledger import (
 )
 from trader.backtest.metrics import deflated_sharpe, sharpe_of_returns
 from trader.config import Config
+from trader.data.rates import CashRate
 from trader.dataset import make_dataset
+from trader.evaluate import continuous_report
 
 COSTS = Costs(5, 5)
 NO_COST = Costs(0, 0)
@@ -130,6 +132,23 @@ def test_costs_are_charged_only_on_real_trades():
     assert two == pytest.approx(rt**2 - 1, rel=1e-9)
 
 
+def test_unavailable_final_session_leaves_a_marked_position_and_no_exit_fee():
+    bars = _bars(np.array([100.0, 100.0, 120.0, np.nan]))
+    signals = pd.Series([1.0, 0.0, -1.0, 0.0], index=bars.index)
+    tradable = bars["open"].notna().to_numpy()
+    plan = plan_from_signals(signals, 20, "signal", tradable)
+    result = run_ledger(bars, plan, COSTS)
+    entry_fill = 100.0 * (1 + COSTS.slippage_bps / 1e4)
+    qty = 10_000.0 / (entry_fill * (1 + COSTS.commission_bps / 1e4))
+
+    assert plan == [(1, None)]
+    assert result.trades.empty and result.exposure.iloc[-1]
+    assert result.terminal_shares == pytest.approx(qty)
+    assert result.traded_notional == pytest.approx(qty * entry_fill)
+    assert result.equity.iloc[-1] == pytest.approx(qty * 120.0)
+    assert any(event["event"] == "terminal_unresolved" for event in result.events)
+
+
 def test_cash_accrues_while_flat_and_not_while_invested():
     bars = _bars(np.full(11, 100.0))
     r = np.r_[0.5, np.full(10, 0.001)]  # first value is ignored (no prior period)
@@ -140,6 +159,47 @@ def test_cash_accrues_while_flat_and_not_while_invested():
     assert inv.total_return == pytest.approx(0.001, abs=1e-12)
     # Excess returns subtract the same cash return.
     np.testing.assert_allclose(flat.excess_returns.to_numpy(), 0.0, atol=1e-15)
+
+
+@pytest.mark.parametrize("bad_rate", [np.nan, np.inf])
+def test_ledger_refuses_uncovered_or_nonfinite_cash_intervals(bad_rate):
+    bars = _bars(np.full(4, 100.0))
+    rates = np.array([0.0, 0.0, bad_rate, 0.0])
+    with pytest.raises(ValueError, match="cash"):
+        run_ledger(bars, [], NO_COST, rates)
+
+
+def test_ledger_rejects_cash_series_for_different_sessions():
+    bars = _bars(np.full(4, 100.0))
+    shifted = pd.Series(0.01, index=bars.index + pd.Timedelta(days=1))
+    with pytest.raises(ValueError, match="same index"):
+        run_ledger(bars, [], NO_COST, shifted)
+
+
+def test_benchmark_keeps_the_candidate_session_grid():
+    bars = _bars(np.full(5, 100.0))
+    benchmark = bars.drop(index=bars.index[1])
+    cash = CashRate(pd.Series([0.0, 0.01, 0.02, 0.0, 0.0], index=bars.index), "fixture")
+    cfg = Config(backtest={"n_random": 0, "commission_bps": 0, "slippage_bps": 0})
+
+    report, _ = continuous_report(bars, pd.Series(0, index=bars.index), cfg, benchmark, cash)
+
+    assert report["oos_sessions"] == 5
+    # Benchmark has no bar the first day it could enter, so cash still earns both returns.
+    assert report["oos_bench_total_return"] == pytest.approx(1.01 * 1.02 - 1)
+
+
+@pytest.mark.parametrize("endpoint", [0, -1])
+def test_benchmark_must_cover_both_period_endpoints(endpoint):
+    bars = _bars(np.full(5, 100.0))
+    benchmark = bars.drop(index=bars.index[endpoint])
+    cfg = Config(backtest={"n_random": 0, "cash": "zero"})
+
+    report, _ = continuous_report(bars, pd.Series(0, index=bars.index), cfg, benchmark)
+
+    assert report["oos_sessions"] == 5
+    assert np.isnan(report["oos_bench_total_return"])
+    assert np.isnan(report["excess_vs_bench"])
 
 
 def test_ledger_rejects_overlapping_or_out_of_range_trades():
@@ -170,6 +230,52 @@ def test_random_plans_match_exposure_and_turnover_exactly():
             assert len(res.trades) == len(base.trades)
             starts.add(tuple(rp))
         assert len(starts) > 150  # timing really varies
+
+
+def test_random_plan_preserves_the_terminal_holding():
+    plan = [(3, 6), (16, None)]
+    rng = np.random.default_rng(12)
+
+    for _ in range(25):
+        (entry, exit_), terminal = random_plan(plan, 20, rng)
+        assert exit_ - entry == 3
+        assert terminal == (16, None)
+
+
+def test_random_test_rejects_plans_with_missing_decisions_or_fills(monkeypatch):
+    import trader.backtest.ledger as ledger
+
+    bars = _bars(np.linspace(100.0, 130.0, 14))
+    bars.loc[bars.index[[2, 8]], ["open", "close"]] = np.nan
+    choices = iter([[(3, 6)], [(5, 8)], [(10, 13)]])
+    monkeypatch.setattr(ledger, "random_plan", lambda *args, **kwargs: next(choices))
+    scored_entries = []
+
+    def statistic(result):
+        scored_entries.append(result.trades.iloc[0]["entry_date"])
+        return result.total_return
+
+    comparison = random_portfolio_test(bars, [(4, 7)], NO_COST, statistic, n_draws=1, seed=3)
+
+    assert scored_entries == [bars.index[4], bars.index[10]]
+    assert comparison["n_draws"] == 1
+    assert 0 < comparison["p_value"] <= 1
+
+
+def test_random_test_leaves_significance_unavailable_when_draws_are_not_finite():
+    bars = _bars(np.linspace(100.0, 110.0, 10))
+    calls = 0
+
+    def statistic(result):
+        nonlocal calls
+        calls += 1
+        return result.total_return if calls <= 2 else float("nan")
+
+    comparison = random_portfolio_test(bars, [(2, 5)], NO_COST, statistic, n_draws=3, seed=3)
+
+    assert comparison["n_draws"] == 1
+    assert np.isnan(comparison["p_value"])
+    assert np.isnan(comparison["percentile"])
 
 
 def test_random_portfolio_p_value_rewards_foresight_only():

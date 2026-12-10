@@ -21,7 +21,7 @@ from trader.config import Config, DataConfig, LabelConfig
 from trader.data.availability import available_at, same_session
 from trader.data.calendar import session_rows, sessions
 from trader.data.prices import RAW_COLUMNS, adjusted_from_raw, from_yahoo, reconcile
-from trader.data.store import cache_path, load_bars_report, read_bars, write_bars
+from trader.data.store import cache_path, load_bars_report, read_bars, validate_bars, write_bars
 from trader.dataset import make_dataset
 from trader.features.build import build_features
 from trader.labels import forward_return, label_ends, make_labels
@@ -218,6 +218,65 @@ def test_execution_prices_are_raw_and_features_adjusted():
     px = execution_prices(b)
     assert px.basis == "raw" and px.opens[5] == b["raw_open"].iloc[5]
     assert px.splits[60] == 4.0 and px.dividends[30] == 0.80
+
+
+def test_actions_survive_price_gaps_and_the_ledger_marks_them_without_a_fill():
+    bars = week_bars()
+    prices = ["open", "high", "low", "close"]
+    raw_prices = [f"raw_{column}" for column in prices]
+    split_day, dividend_day = bars.index[4:6]
+    for column in prices:
+        bars[column] = 50.0
+        bars[f"raw_{column}"] = np.where(bars.index < split_day, 100.0, 50.0)
+    bars["split"] = 1.0
+    bars["dividend"] = 0.0
+    bars.loc[split_day, "split"] = 2.0
+    bars.loc[dividend_day, "dividend"] = 1.25
+    bars.loc[[split_day, dividend_day], prices + raw_prices] = np.nan
+
+    rows = session_rows(validate_bars(bars))
+    assert not rows.loc[split_day, "tradable"] and not rows.loc[dividend_day, "tradable"]
+    assert rows.loc[split_day, "split"] == 2.0
+    assert rows.loc[dividend_day, "dividend"] == 1.25
+    assert rows.loc[[split_day, dividend_day], prices + raw_prices].isna().all().all()
+
+    result = run_ledger(rows, [(1, 6)], NO_COST)
+    assert result.basis == "raw"
+    assert result.equity.loc[split_day] == pytest.approx(10_000.0)
+    # The dividend becomes cash and reduces the stale per-share mark by the same amount.
+    assert result.equity.loc[dividend_day] == pytest.approx(10_000.0)
+    assert result.dividends_received == pytest.approx(250.0)
+    assert result.trades.iloc[0]["exit_date"] == rows.index[6]
+    assert result.trades.iloc[0]["return"] == pytest.approx(0.025)
+
+
+def test_yahoo_actions_only_rows_make_it_to_the_bar_cache(tmp_path, monkeypatch):
+    import yfinance
+
+    from trader.data.yahoo import download_bars
+
+    raw = week_bars()
+    raw["adj close"] = raw["close"]
+    raw["stock splits"] = 0.0
+    raw["dividends"] = 0.0
+    action, empty = raw.index[4:6]
+    raw.loc[[action, empty], ["open", "close", "high", "low", "adj close"]] = np.nan
+    raw.loc[action, ["stock splits", "dividends"]] = [2.0, 1.5]
+    monkeypatch.setattr(yfinance, "download", lambda *args, **kwargs: raw)
+    cfg = DataConfig(cache_dir=tmp_path / "raw", snapshot_dir=tmp_path / "snap", period="max")
+
+    def fetch(tickers, start, end):
+        return download_bars(tickers, period=cfg.period, start=start, end=end)
+
+    frames, _ = load_bars_report(
+        ["AAA"], cfg, now=T("2026-11-13 18:00", tz="America/New_York"), fetch=fetch
+    )
+    path = cache_path(cfg.cache_dir, "yahoo", "AAA")
+    pd.testing.assert_frame_equal(frames["AAA"], read_bars(path).bars)
+    assert frames["AAA"].loc[action, "split"] == 2.0
+    assert frames["AAA"].loc[action, "dividend"] == 1.5
+    assert np.isnan(frames["AAA"].loc[action, "raw_open"])
+    assert empty not in frames["AAA"].index
 
 
 def test_offline_fixture_carries_reconciled_raw_prices():

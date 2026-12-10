@@ -33,6 +33,15 @@ def has_raw(bars: pd.DataFrame) -> bool:
     return all(c in bars.columns for c in RAW_COLUMNS)
 
 
+def corporate_actions(
+    bars: pd.DataFrame, dividend: str = "dividend", split: str = "split"
+) -> pd.Series:
+    """Mask rows carrying a usable dividend or split, even without prices."""
+    div = bars.get(dividend, pd.Series(0.0, index=bars.index)).astype(float)
+    ratio = bars.get(split, pd.Series(1.0, index=bars.index)).astype(float)
+    return (div.gt(0) & div.lt(float("inf"))) | (ratio.gt(0) & ratio.lt(float("inf")) & ratio.ne(1))
+
+
 def later_split_factor(split: pd.Series) -> pd.Series:
     """Product of the split ratios strictly after each date (1 after the last split)."""
     r = split.where(split > 0, 1.0).fillna(1.0).to_numpy(dtype=float)
@@ -51,8 +60,9 @@ def from_yahoo(raw: pd.DataFrame) -> pd.DataFrame:
     close = raw["close"].astype(float)
     ratio = raw["adj close"].astype(float) / close
     split = raw.get("stock splits", pd.Series(0.0, index=raw.index)).astype(float)
-    split = split.where(split > 0, 1.0).fillna(1.0)
-    div = raw.get("dividends", pd.Series(0.0, index=raw.index)).astype(float).fillna(0.0)
+    split = split.where(np.isfinite(split) & (split > 0), 1.0)
+    div = raw.get("dividends", pd.Series(0.0, index=raw.index)).astype(float)
+    div = div.where(np.isfinite(div) & (div > 0), 0.0)
     factor = later_split_factor(split)
     out = pd.DataFrame(index=raw.index)
     for c in PRICE:

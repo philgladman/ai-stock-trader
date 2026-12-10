@@ -102,12 +102,62 @@ def test_offline_covered_range_served_and_trimmed(tmp_path):
     assert bars["AAA"].index[0] >= T("2026-07-01") and bars["AAA"].index[-1] <= T("2026-11-30")
 
 
+@pytest.mark.parametrize("missing", ["2026-11-02", "2026-12-02"])
+def test_wide_offline_cache_still_needs_priced_bars_at_explicit_endpoints(tmp_path, missing):
+    cfg = cfg_for(tmp_path, start=date(2026, 11, 2), end=date(2026, 12, 2))
+    bars = frame("2026-10-01", "2026-12-08").drop(index=T(missing))
+    seed_cache(cfg, "AAA", bars, requested_start=date(2026, 10, 1))
+
+    with pytest.raises(RangeMismatchError, match="AAA"):
+        load_bars(["AAA"], cfg, offline=True, now=NOW)
+
+
 def test_offline_stale_period_cache_warns_but_serves(tmp_path):
     cfg = cfg_for(tmp_path, period="3mo")
     seed_cache(cfg, "AAA", frame("2026-06-01", "2026-12-01"), requested_start=date(2026, 6, 1))
     bars, report = load_bars_report(["AAA"], cfg, offline=True, now=NOW)
     assert report.status == {"AAA": "stale"} and "2026-12-01" in report.warnings[0]
     assert bars["AAA"].index[-1] == T("2026-12-01")
+
+
+def test_end_only_download_anchors_period_to_the_explicit_end(tmp_path):
+    cfg = cfg_for(tmp_path, period="1mo", end=date(2026, 12, 2))
+    fetch = FakeFetch({"AAA": frame("2026-09-01", "2026-12-08")})
+    bars, report = load_bars_report(["AAA"], cfg, now=NOW, fetch=fetch)
+
+    assert fetch.calls == [(["AAA"], date(2026, 11, 2), date(2026, 12, 3))]
+    assert report.status == {"AAA": "full"}
+    pd.testing.assert_index_equal(
+        bars["AAA"].index, sessions(T("2026-11-02"), T("2026-12-02")), check_freq=False
+    )
+
+
+@pytest.mark.parametrize(
+    ("first", "last"),
+    [("2026-11-05", "2026-12-02"), ("2026-11-02", "2026-11-30")],
+)
+def test_download_does_not_accept_partial_explicit_range(tmp_path, first, last):
+    cfg = cfg_for(tmp_path, start=date(2026, 11, 2), end=date(2026, 12, 2))
+    fetch = FakeFetch({"AAA": frame(first, last)})
+
+    with pytest.raises(DownloadError, match="AAA"):
+        load_bars(["AAA"], cfg, now=NOW, fetch=fetch)
+
+    assert not cache_path(cfg.cache_dir, "yahoo", "AAA").exists()
+
+
+@pytest.mark.parametrize("start", [None, date(2026, 11, 2)])
+def test_failed_explicit_end_update_refuses_old_cached_bars(tmp_path, start):
+    cfg = cfg_for(tmp_path, start=start, period="1mo", end=date(2026, 12, 2))
+    old = frame("2026-11-02", "2026-11-30")
+    seed_cache(cfg, "AAA", old, requested_start=date(2026, 11, 2))
+    fetch = FakeFetch({}, fail={"AAA": 99})
+
+    with pytest.raises(DownloadError, match="AAA"):
+        load_bars(["AAA"], cfg, now=NOW, fetch=fetch, sleep=lambda _: None)
+
+    path = cache_path(cfg.cache_dir, "yahoo", "AAA")
+    pd.testing.assert_frame_equal(read_bars(path).bars, old, check_freq=False)
 
 
 def test_cache_hit_needs_no_download(tmp_path):
@@ -167,7 +217,7 @@ def test_one_bad_ticker_does_not_abort_the_others(tmp_path):
     fetch = FakeFetch(data, fail={"BAD": 99})
     with pytest.raises(DownloadError) as err:
         load_bars(["AAA", "BAD", "BBB"], cfg, now=NOW, fetch=fetch, sleep=lambda s: None)
-    assert set(err.value.failures) == {"BAD"} and "rate limited" in err.value.failures["BAD"]
+    assert err.value.failures == {"BAD": "ConnectionError"}
     for t in ("AAA", "BBB"):  # the good tickers were still cached
         assert cache_path(cfg.cache_dir, "yahoo", t).exists()
 
