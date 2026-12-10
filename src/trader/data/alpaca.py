@@ -21,6 +21,8 @@ from datetime import date, datetime, timedelta
 
 import pandas as pd
 
+from trader.data.calendar import before_date
+
 _PERIOD_DAYS = {"1y": 365, "2y": 730, "5y": 1826, "10y": 3652, "max": 3652 * 3}
 
 
@@ -71,5 +73,6 @@ def download_bars(
     for t in tickers:
         if t in bars.index.get_level_values("symbol"):
             sym = bars.xs(t, level="symbol")
-            out[t] = pd.DataFrame(sym[["open", "high", "low", "close", "volume"]])
+            daily = pd.DataFrame(sym[["open", "high", "low", "close", "volume"]])
+            out[t] = before_date(daily, end) if end is not None else daily
     return out

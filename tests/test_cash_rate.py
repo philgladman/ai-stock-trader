@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import io
+from urllib.parse import parse_qs, urlsplit
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -119,6 +122,32 @@ def test_cache_roundtrip_and_offline_load(tmp_path):
     idx = nyse_sessions("2024-01-02", 5)
     cr = load_cash_rate(idx, tmp_path, offline=True)
     assert cr.source == "fred:DTB3" and len(cr.returns) == 5 and cr.returns.iloc[1] > 0
+
+
+def test_research_rate_request_and_cached_observations_stop_before_cutoff(tmp_path, monkeypatch):
+    cut = pd.Timestamp("2024-01-05")
+    idx = nyse_sessions("2024-01-02", 3)
+    path = rates.fred_cache_path(tmp_path)
+    write_rate(path, parse_fred_csv(FRED_CSV), "fred")
+    before = path.read_bytes()
+    calls = []
+
+    def fake_urlopen(url, timeout):
+        calls.append(parse_qs(urlsplit(url).query))
+        return io.BytesIO(FRED_CSV.encode())
+
+    monkeypatch.setattr(rates.urllib.request, "urlopen", fake_urlopen)
+    result = load_cash_rate(idx, tmp_path, cut_before=cut)
+    assert calls and calls[0]["coed"] == ["2024-01-04"]
+    assert result.source == "fred:DTB3"
+    assert (result.returns.index < cut).all()
+
+    cached, _ = read_rate(path, cut_before=cut)
+    assert (cached.index < cut).all()
+    pd.testing.assert_series_equal(
+        load_cash_rate(idx, tmp_path, offline=True, cut_before=cut).returns, result.returns
+    )
+    assert path.read_bytes() == before
 
 
 def test_fred_failure_uses_cache_then_irx(tmp_path, monkeypatch):

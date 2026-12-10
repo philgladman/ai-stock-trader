@@ -18,6 +18,7 @@ from pathlib import Path
 import pandas as pd
 
 from trader.config import Config, load_config
+from trader.data.calendar import sessions
 from trader.data.quality import flag_bars
 from trader.data.rates import IRX, CashRate, load_cash_rate
 from trader.data.snapshots import record_snapshot
@@ -30,7 +31,7 @@ from trader.redact import redact
 from trader.tracking import display_uri
 
 
-def _load(cfg: Config, args: argparse.Namespace) -> tuple[dict, dict]:
+def _load(cfg: Config, args: argparse.Namespace, cut_before: pd.Timestamp) -> tuple[dict, dict]:
     if cfg.data.source == "alpaca":
         logging.getLogger(__name__).warning(
             "data.source alpaca uses the free IEX feed (a small share of consolidated "
@@ -47,38 +48,28 @@ def _load(cfg: Config, args: argparse.Namespace) -> tuple[dict, dict]:
         refresh=getattr(args, "refresh", False),
         offline=args.offline,
         trading_mode=cfg.trading.mode,
+        cut_before=cut_before,
     )
     return bars, context
-
-
-def before_holdout(frames: dict, end: pd.Timestamp) -> dict:
-    """Drop rows dated on or after ``end`` (the pinned holdout start)."""
-    return {t: f.loc[f.index < end] for t, f in frames.items()}
 
 
 def _cash(
     cfg: Config,
     args: argparse.Namespace,
     bars: dict,
-    end: pd.Timestamp | None = None,
+    cut_before: pd.Timestamp,
 ) -> CashRate | None:
-    """FRED DTB3 cash returns on the sessions spanned by ``bars`` (None if disabled).
-
-    ``end`` cuts the sessions (research paths pass the pinned holdout start).
-    """
+    """FRED DTB3 cash returns on the research sessions spanned by ``bars``."""
     if cfg.backtest.cash != "dtb3":
         return None
-    from trader.data.calendar import sessions
-
-    if end is not None:
-        bars = before_holdout(bars, end)
-
     first = min(b.index[0] for b in bars.values() if len(b))
     last = max(b.index[-1] for b in bars.values() if len(b))
     irx = None
     if cfg.data.source == "yahoo":  # cross-check / fallback; never fatal
         try:
-            irx = load_bars([IRX], cfg.data, offline=args.offline)[IRX]["close"]
+            irx = load_bars([IRX], cfg.data, offline=args.offline, cut_before=cut_before)[IRX][
+                "close"
+            ]
         except Exception as exc:
             logging.getLogger(__name__).warning("no ^IRX cross-check: %s", type(exc).__name__)
     return load_cash_rate(
@@ -89,6 +80,7 @@ def _cash(
         tolerance_bps=cfg.backtest.cash_crosscheck_bps,
         max_ffill=cfg.data.max_ffill_days,
         calendar=cfg.data.calendar,
+        cut_before=cut_before,
     )
 
 
@@ -172,8 +164,7 @@ def cmd_download(args: argparse.Namespace) -> int:
 
 def cmd_features(args: argparse.Namespace) -> int:
     cfg = _config(args)
-    bars, context = _load(cfg, args)
-    bars = before_holdout(bars, pd.Timestamp(load_prereg().holdout_start))
+    bars, context = _load(cfg, args, pd.Timestamp(load_prereg().holdout_start))
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     for t in cfg.tickers:
@@ -192,10 +183,9 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     from trader.evaluate import evaluate_config, trials_path
 
     cfg = _config(args)
-    bars, context = _load(cfg, args)
     holdout_start = pd.Timestamp(load_prereg().holdout_start)
-    bars = before_holdout(bars, holdout_start)
-    cash = _cash(cfg, args, bars, end=holdout_start)
+    bars, context = _load(cfg, args, holdout_start)
+    cash = _cash(cfg, args, bars, cut_before=holdout_start)
     snapshot = _snapshot(cfg, bars, cash, "evaluate", cut_before=holdout_start)
     results, trial_no, run = evaluate_config(cfg, bars, context, snapshot, cash)
     for res in results:
@@ -294,10 +284,16 @@ def cmd_train(args: argparse.Namespace) -> int:
     from trader.evaluate import research_dataset, train_and_save
 
     cfg = _config(args)
-    bars, context = _load(cfg, args)
+    holdout_start = pd.Timestamp(load_prereg().holdout_start)
+    bars, context = _load(cfg, args, holdout_start)
     for t in cfg.tickers:
         ds = research_dataset(t, bars, cfg, context)
-        snap = record_snapshot(ds.inputs, cfg.data.snapshot_dir, "train", extra={"ticker": t})
+        snap = record_snapshot(
+            ds.inputs,
+            cfg.data.snapshot_dir,
+            "train",
+            extra={"ticker": t, "cut_before": holdout_start.date().isoformat()},
+        )
         out = train_and_save(ds, cfg)
         print("saved", out, f"(inputs snapshot {snap})")
     return 0

@@ -184,15 +184,65 @@ def test_fake_secret_never_reaches_stdout_config_json_or_trials(
 
 def test_offline_fixture_evaluates_before_the_pinned_holdout(tmp_path, monkeypatch, capsys):
     """The same run the Docker job does inside the image."""
-    from trader.cli import main
+    from trader import cli
+    from trader.data.store import read_bars
 
+    cut = pd.Timestamp("2025-12-04")
+    path = FIXTURE / "raw" / "yahoo" / "1d" / "AAA.parquet"
+    assert cut in read_bars(path).bars.index  # the immutable fixture crosses the fence
+    before = path.read_bytes()
+    market_requests = []
+    cash_requests = []
+    load_bars, load_cash = cli.load_bars, cli.load_cash_rate
+
+    def fenced_bars(tickers, *args, **kwargs):
+        assert pd.Timestamp(kwargs["cut_before"]) == cut
+        market_requests.append(set(tickers))
+        frames = load_bars(tickers, *args, **kwargs)
+        assert all((frame.index < cut).all() for frame in frames.values())
+        return frames
+
+    def fenced_cash(sessions, *args, **kwargs):
+        assert pd.Timestamp(kwargs["cut_before"]) == cut
+        assert (sessions < cut).all()
+        cash_requests.append(True)
+        return load_cash(sessions, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "load_bars", fenced_bars)
+    monkeypatch.setattr(cli, "load_cash_rate", fenced_cash)
     monkeypatch.chdir(tmp_path)
     cfg_path = _fixture_config(tmp_path)
     out_json = tmp_path / "results.json"
-    assert main(["evaluate", "-c", str(cfg_path), "--offline", "--no-tracking",
-                 "--json", str(out_json)]) == 0  # fmt: skip
+    assert cli.main(["evaluate", "-c", str(cfg_path), "--offline", "--no-tracking",
+                     "--json", str(out_json)]) == 0  # fmt: skip
+    assert market_requests == [{"AAA", "SPY", "^VIX"}, {"^IRX"}]
+    assert cash_requests == [True]
+    assert path.read_bytes() == before
     (res,) = json.loads(out_json.read_text())
     s = res["summary"]
     assert s["dsr_headline"] == "all_trials" and s["cash_source"] == "fred:DTB3"
     assert pd.Timestamp(s["oos_end"]) <= pd.Timestamp("2025-11-03")
     assert "holdout (not scored)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", ["features", "train"])
+def test_other_research_commands_bound_cached_market_inputs(command, tmp_path, monkeypatch):
+    from trader import cli
+
+    cut = pd.Timestamp("2025-12-04")
+    load_bars = cli.load_bars
+    requests = []
+
+    def fenced_bars(tickers, *args, **kwargs):
+        assert pd.Timestamp(kwargs["cut_before"]) == cut
+        frames = load_bars(tickers, *args, **kwargs)
+        assert all((frame.index < cut).all() for frame in frames.values())
+        requests.append(set(tickers))
+        return frames
+
+    monkeypatch.setattr(cli, "load_bars", fenced_bars)
+    monkeypatch.chdir(tmp_path)
+    cfg_path = _fixture_config(tmp_path)
+
+    assert cli.main([command, "-c", str(cfg_path), "--offline", "--no-tracking"]) == 0
+    assert requests == [{"AAA", "SPY", "^VIX"}]

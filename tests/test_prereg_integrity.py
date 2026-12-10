@@ -244,6 +244,74 @@ def test_train_refuses_dataset_bounds_that_would_reach_the_holdout(
     assert not cfg.artifacts_dir.exists()
 
 
+@pytest.mark.parametrize("forged_bounds", [False, True])
+def test_walk_forward_refuses_holdout_dates_before_any_fit(
+    tmp_path, universe, pinned_in_sample, monkeypatch, forged_bounds
+):
+    import trader.evaluate as ev
+
+    cfg = _cfg(tmp_path)
+    cfg.backtest.cash = "zero"
+    ds = make_dataset("AAA", universe, cfg, cfg.features.context)
+    assert ds.X.index[-1] >= pd.Timestamp(pinned_in_sample.holdout_start)
+    if forged_bounds:
+        ds.bounds = (len(ds.X), len(ds.X))
+
+    def unexpected_fit(*args, **kwargs):
+        pytest.fail("walk-forward touched the estimator for a dataset with protected dates")
+
+    monkeypatch.setattr(ev, "_fit_predict", unexpected_fit)
+    with pytest.raises(FrozenCandidateRequiredError):
+        ev.walk_forward(ds, cfg)
+
+
+def test_walk_forward_clamps_forged_oos_bounds_to_the_pinned_dev_end(
+    tmp_path, universe, pinned_in_sample, monkeypatch
+):
+    import trader.evaluate as ev
+
+    cfg = _cfg(tmp_path)
+    cfg.backtest.cash = "zero"
+    cfg.backtest.n_random = 0
+    ds = research_dataset("AAA", universe, cfg, cfg.features.context)
+    dev_end = pd.Timestamp(pinned_in_sample.dev_oos_end)
+    assert dev_end < ds.X.index[-1] < pd.Timestamp(pinned_in_sample.holdout_start)
+    ds.bounds = (len(ds.X), len(ds.X))
+
+    def predict(dataset, train, test, cfg):
+        assert dataset.X.index[train].max() <= dev_end
+        assert dataset.X.index[test].max() <= dev_end
+        return None, pd.Series(0.0, index=dataset.X.index[test])
+
+    monkeypatch.setattr(ev, "_fit_predict", predict)
+    report = ev.walk_forward(ds, cfg)
+    assert report["summary"]["oos_end"] == dev_end.date().isoformat()
+
+
+def test_walk_forward_refuses_a_development_label_ending_past_retained_rows(
+    tmp_path, universe, pinned_in_sample, monkeypatch
+):
+    import trader.evaluate as ev
+
+    cfg = _cfg(tmp_path)
+    cfg.backtest.cash = "zero"
+    ds = research_dataset("AAA", universe, cfg, cfg.features.context)
+    assert ds.X.index.equals(ds.y.index) and ds.X.index.equals(ds.bars.index)
+    assert ds.X.index[-1] < pd.Timestamp(pinned_in_sample.holdout_start)
+    decision_date = ds.y.first_valid_index()
+    assert decision_date is not None and decision_date <= pd.Timestamp(pinned_in_sample.dev_oos_end)
+    decision = ds.X.index.get_loc(decision_date)
+    assert ds.label_end[decision] < len(ds.X)
+    ds.label_end[decision] = len(ds.X)
+
+    def unexpected_fit(*args, **kwargs):
+        pytest.fail("walk-forward fitted a dataset with a label beyond its retained rows")
+
+    monkeypatch.setattr(ev, "_fit_predict", unexpected_fit)
+    with pytest.raises(FrozenCandidateRequiredError, match="pinned development period"):
+        ev.walk_forward(ds, cfg)
+
+
 @pytest.mark.parametrize(
     "args",
     [

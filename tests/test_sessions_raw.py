@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 
 from trader.backtest.costs import Costs
+from trader.backtest.engine import run_backtest
 from trader.backtest.ledger import (
     apply_session_policy,
     buy_and_hold_plan,
@@ -43,6 +44,17 @@ def week_bars(drop: list[str] | None = None) -> pd.DataFrame:
     return b.drop(index=[T(d) for d in drop or []])
 
 
+def with_raw_quotes(bars: pd.DataFrame) -> pd.DataFrame:
+    return bars.assign(
+        raw_open=bars["open"],
+        raw_high=bars["high"],
+        raw_low=bars["low"],
+        raw_close=bars["close"],
+        dividend=0.0,
+        split=1.0,
+    )
+
+
 # --------------------------------------------------------------------------- R3: sessions
 
 
@@ -67,8 +79,16 @@ def test_missing_friday_gives_an_explicit_skip_not_a_monday_entry():
     assert res.total_return == 0.0 and len(res.trades) == 0
 
 
-def test_horizon_counts_sessions_and_a_missing_exit_is_carried():
-    rows = session_rows(week_bars(drop=["2026-11-06"]))
+@pytest.mark.parametrize("raw_gap", [False, True])
+def test_horizon_counts_sessions_and_a_missing_exit_is_carried(raw_gap):
+    gap = T("2026-11-06")
+    bars = week_bars()
+    if raw_gap:
+        bars = with_raw_quotes(bars)
+        bars.loc[gap, "raw_close"] = np.nan
+    else:
+        bars = bars.drop(index=gap)
+    rows = session_rows(bars)
     trad = rows["tradable"].to_numpy()
     sig = pd.Series(0.0, index=rows.index)
     sig.loc["2026-11-02"] = 1  # Monday BUY -> Tuesday entry
@@ -85,14 +105,25 @@ def test_horizon_counts_sessions_and_a_missing_exit_is_carried():
     p2 = plan_from_signals(sig.reindex(full.index).fillna(0), 3, "time")
     assert full.index[p2[0][1]] == T("2026-11-06")
     res = run_ledger(rows, plan, NO_COST)
+    assert res.basis == ("raw" if raw_gap else "adjusted")
     assert res.trades.iloc[0]["exit_date"] == T("2026-11-09")
     assert not np.isnan(res.equity).any()  # marked at the last close on the gap
 
 
-def test_labels_follow_the_policy_and_extend_the_purge_span():
-    rows = session_rows(week_bars(drop=["2026-11-06"]))
+@pytest.mark.parametrize("raw_gap", [False, True])
+def test_labels_follow_the_policy_and_extend_the_purge_span(raw_gap):
+    gap = T("2026-11-06")
+    bars = week_bars()
+    if raw_gap:
+        bars = with_raw_quotes(bars)
+        bars.loc[gap, "raw_open"] = np.nan
+    else:
+        bars = bars.drop(index=gap)
+    rows = session_rows(bars)
     cfg = LabelConfig(horizon=3, buy_threshold=0.01, sell_threshold=-0.01)
     y = make_labels(rows, cfg)
+    if raw_gap:  # the label API must enforce eligibility without a precomputed flag, too
+        pd.testing.assert_series_equal(make_labels(bars, cfg), y)
     pos = {d: i for i, d in enumerate(rows.index)}
     assert np.isnan(y.loc["2026-11-05"])  # entry session (Fri) has no bar: skipped
     assert np.isnan(y.loc["2026-11-06"])  # no bar on the decision session
@@ -220,7 +251,36 @@ def test_execution_prices_are_raw_and_features_adjusted():
     assert px.splits[60] == 4.0 and px.dividends[30] == 0.80
 
 
-def test_actions_survive_price_gaps_and_the_ledger_marks_them_without_a_fill():
+@pytest.mark.parametrize("bad_quote", [np.nan, 0.0, np.inf])
+def test_one_bad_raw_quote_skips_the_entry_without_adjusted_fallback(bad_quote):
+    bars = with_raw_quotes(week_bars())
+    signal_day, entry_day = bars.index[:2]
+    bars.loc[entry_day, "raw_open"] = bad_quote
+    px = execution_prices(bars)
+    assert px.basis == "raw"
+    assert px.tradable[:3] == [True, False, True]
+    assert not session_rows(bars).loc[entry_day, "tradable"]
+
+    signal = pd.Series(0.0, index=bars.index)
+    signal.loc[signal_day] = 1
+    result = run_backtest(signal, bars, horizon=3, costs=NO_COST)
+    assert result.trades.empty and result.total_return == 0.0
+    with pytest.raises(ValueError, match="session without a bar"):
+        run_ledger(bars, [(1, 4)], NO_COST)
+
+
+def test_partial_raw_schema_fails_explicitly_and_legacy_frames_still_run():
+    bars = with_raw_quotes(week_bars())
+    partial = bars.drop(columns="dividend")
+    with pytest.raises(ValueError, match="raw"):
+        execution_prices(partial)
+    with pytest.raises(ValueError, match="raw"):
+        validate_bars(partial)
+    assert run_ledger(bars.drop(columns=RAW_COLUMNS), [(1, 2)], NO_COST).basis == "adjusted"
+
+
+@pytest.mark.parametrize("raw_gap", [False, True])
+def test_actions_survive_price_gaps_and_the_ledger_marks_them_without_a_fill(raw_gap):
     bars = week_bars()
     prices = ["open", "high", "low", "close"]
     raw_prices = [f"raw_{column}" for column in prices]
@@ -232,13 +292,14 @@ def test_actions_survive_price_gaps_and_the_ledger_marks_them_without_a_fill():
     bars["dividend"] = 0.0
     bars.loc[split_day, "split"] = 2.0
     bars.loc[dividend_day, "dividend"] = 1.25
-    bars.loc[[split_day, dividend_day], prices + raw_prices] = np.nan
+    gap_columns = raw_prices if raw_gap else prices + raw_prices
+    bars.loc[[split_day, dividend_day], gap_columns] = np.nan
 
     rows = session_rows(validate_bars(bars))
     assert not rows.loc[split_day, "tradable"] and not rows.loc[dividend_day, "tradable"]
     assert rows.loc[split_day, "split"] == 2.0
     assert rows.loc[dividend_day, "dividend"] == 1.25
-    assert rows.loc[[split_day, dividend_day], prices + raw_prices].isna().all().all()
+    assert rows.loc[[split_day, dividend_day], gap_columns].isna().all().all()
 
     result = run_ledger(rows, [(1, 6)], NO_COST)
     assert result.basis == "raw"
@@ -248,6 +309,14 @@ def test_actions_survive_price_gaps_and_the_ledger_marks_them_without_a_fill():
     assert result.dividends_received == pytest.approx(250.0)
     assert result.trades.iloc[0]["exit_date"] == rows.index[6]
     assert result.trades.iloc[0]["return"] == pytest.approx(0.025)
+
+    terminal = run_ledger(rows.loc[:dividend_day], [(1, None)], NO_COST)
+    assert terminal.entries_filled == 1 and terminal.exits_filled == 0
+    assert terminal.terminal_shares == pytest.approx(200.0)
+    assert terminal.traded_notional == pytest.approx(10_000.0)
+    assert terminal.equity.iloc[-1] == pytest.approx(10_000.0)
+    assert terminal.dividends_received == pytest.approx(250.0)
+    assert any(event["event"] == "terminal_unresolved" for event in terminal.events)
 
 
 def test_yahoo_actions_only_rows_make_it_to_the_bar_cache(tmp_path, monkeypatch):
@@ -321,6 +390,33 @@ def test_legacy_cache_without_raw_prices_is_refreshed_online(tmp_path):
         ["AAA"], cfg, offline=True, now=now.tz_localize("America/New_York")
     )
     assert offline.status["AAA"] in ("cache", "stale")
+
+
+def test_refresh_upgrades_explicit_adjusted_only_cache_without_mixing_price_bases(tmp_path):
+    start = date(2026, 6, 1)
+    cfg = DataConfig(cache_dir=tmp_path / "raw", snapshot_dir=tmp_path / "snap", start=start)
+    adjusted = make_bars(n=140, start=start.isoformat())
+    old = adjusted.iloc[:-7]
+    path = cache_path(cfg.cache_dir, "yahoo", "AAA")
+    assert write_bars(path, old, "AAA", "yahoo", requested_start=start)["raw_prices"] is False
+
+    fresh = with_raw_quotes(adjusted)
+    split_day = fresh.index[40]
+    fresh.loc[split_day, "split"] = 2.0
+    cols = ["raw_open", "raw_high", "raw_low", "raw_close"]
+    fresh.loc[fresh.index < split_day, cols] *= 2.0
+    calls = []
+
+    def fetch(tickers, start, end):
+        calls.append(start)
+        return {"AAA": fresh.loc[(fresh.index >= T(start)) & (fresh.index < T(end))]}
+
+    now = fresh.index[-1].tz_localize("America/New_York") + pd.Timedelta(hours=20)
+    bars, report = load_bars_report(["AAA"], cfg, now=now, fetch=fetch)
+    assert report.status == {"AAA": "full"} and calls[-1] == start
+    assert read_bars(path).meta["raw_prices"] is True
+    pd.testing.assert_frame_equal(bars["AAA"], validate_bars(fresh), check_freq=False)
+    pd.testing.assert_frame_equal(read_bars(path).bars, bars["AAA"], check_freq=False)
 
 
 def test_alpaca_iex_bars_use_their_own_cache_alias(tmp_path):

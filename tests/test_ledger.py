@@ -325,7 +325,8 @@ def test_shuffled_labels_through_the_pipeline_are_not_significant(universe, cash
     )
     ds = real_make("AAA", universe, cfg, {"spy": "SPY"})
     rng = np.random.default_rng(0)
-    ds.y = pd.Series(rng.permutation(ds.y.to_numpy()), index=ds.y.index)
+    known = ds.y.notna()
+    ds.y.loc[known] = rng.permutation(ds.y.loc[known].to_numpy())
     s = ev.walk_forward(ds, cfg, universe["SPY"], cash)["summary"]
     assert s["random_p_value"] > 0.05
 

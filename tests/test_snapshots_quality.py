@@ -132,6 +132,70 @@ def test_end_only_download_anchors_period_to_the_explicit_end(tmp_path):
     )
 
 
+@pytest.mark.parametrize("existing_cache", [False, True])
+def test_research_fetch_is_bounded_and_does_not_write_the_shared_cache(tmp_path, existing_cache):
+    cfg = cfg_for(tmp_path, start=date(2026, 10, 1))
+    cut = T("2026-11-20")
+    full = frame("2026-10-01", "2026-12-08")
+    path = cache_path(cfg.cache_dir, "yahoo", "AAA")
+    before = None
+    if existing_cache:
+        seed_cache(cfg, "AAA", full.loc[:"2026-11-17"], requested_start=date(2026, 10, 1))
+        before = path.read_bytes()
+    calls = []
+
+    def fetch(tickers, start, end):
+        calls.append((tickers, end))
+        # A provider which returns additional rows must not bring protected dates in.
+        return {"AAA": full.loc[T(start) :] if start is not None else full}
+
+    bars, _ = load_bars_report(["AAA"], cfg, now=NOW, fetch=fetch, cut_before=cut)
+
+    assert calls and all(call == (["AAA"], cut.date()) for call in calls)
+    pd.testing.assert_frame_equal(bars["AAA"], validate_bars(full.loc[full.index < cut]))
+    if before is None:
+        assert not path.exists()
+    else:
+        assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("index_name", ["date", None])
+def test_research_cache_filters_before_bar_checks_and_leaves_file_intact(
+    tmp_path, monkeypatch, index_name
+):
+    import pyarrow.parquet as pq
+
+    import trader.data.store as store
+
+    cfg = cfg_for(tmp_path, start=date(2026, 10, 1))
+    cut = T("2026-11-20")
+    full = frame("2026-10-01", "2026-12-08").rename_axis(index_name)
+    seed_cache(cfg, "AAA", full, requested_start=date(2026, 10, 1))
+    path = cache_path(cfg.cache_dir, "yahoo", "AAA")
+    before = path.read_bytes()
+    checked = []
+    predicates = []
+    read_table = pq.read_table
+
+    def check_predicate(source, **kwargs):
+        predicates.append(kwargs.get("filters"))
+        return read_table(source, **kwargs)
+
+    def checked_clean(frame, *args, **kwargs):
+        assert (frame.index < cut).all()
+        checked.append(frame)
+        return clean_bars(frame, *args, **kwargs)
+
+    monkeypatch.setattr(pq, "read_table", check_predicate)
+    monkeypatch.setattr(store, "clean_bars", checked_clean)
+    bars, _ = load_bars_report(["AAA"], cfg, offline=True, now=NOW, cut_before=cut)
+
+    assert checked
+    assert predicates == [[(index_name or "__index_level_0__", "<", cut.to_pydatetime())]]
+    pd.testing.assert_frame_equal(bars["AAA"], validate_bars(full.loc[full.index < cut]))
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize(
     ("first", "last"),
     [("2026-11-05", "2026-12-02"), ("2026-11-02", "2026-11-30")],
@@ -220,6 +284,20 @@ def test_one_bad_ticker_does_not_abort_the_others(tmp_path):
     assert err.value.failures == {"BAD": "ConnectionError"}
     for t in ("AAA", "BBB"):  # the good tickers were still cached
         assert cache_path(cfg.cache_dir, "yahoo", t).exists()
+
+
+def test_one_malformed_raw_schema_does_not_block_a_valid_sibling_cache(tmp_path):
+    cfg = cfg_for(tmp_path, start=date(2026, 6, 1))
+    good = frame("2026-06-01", "2026-12-08")
+    bad = good.assign(raw_open=good["open"])
+    fetch = FakeFetch({"AAA": good, "BAD": bad})
+
+    with pytest.raises(DownloadError) as err:
+        load_bars(["AAA", "BAD"], cfg, now=NOW, fetch=fetch)
+
+    assert set(err.value.failures) == {"BAD"}
+    assert cache_path(cfg.cache_dir, "yahoo", "AAA").exists()
+    assert not cache_path(cfg.cache_dir, "yahoo", "BAD").exists()
 
 
 def test_failed_update_falls_back_to_stale_cache_unless_refresh(tmp_path):

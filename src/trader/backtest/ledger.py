@@ -42,6 +42,9 @@ import numpy as np
 import pandas as pd
 
 from trader.backtest.costs import Costs
+from trader.data.prices import RAW_EXEC_COLUMNS as RAW_EXEC_COLUMNS
+from trader.data.prices import has_raw
+from trader.data.prices import tradable_mask as tradable_mask
 
 log = logging.getLogger(__name__)
 
@@ -76,9 +79,6 @@ class LedgerResult:
         return self.returns - self.cash_returns.iloc[1:]
 
 
-RAW_EXEC_COLUMNS = ("raw_open", "raw_close", "dividend", "split")
-
-
 @dataclass(frozen=True)
 class ExecutionPrices:
     opens: list[float]
@@ -89,22 +89,10 @@ class ExecutionPrices:
     basis: str  # "raw" or "adjusted"
 
 
-def tradable_mask(bars: pd.DataFrame) -> np.ndarray:
-    """Sessions with a bar: the ``tradable`` column, else non-missing open and close."""
-    prices = bars[["open", "close"]].to_numpy(dtype=float)
-    has_prices = (np.isfinite(prices) & (prices > 0)).all(axis=1)
-    if "tradable" in bars.columns:
-        return has_prices & bars["tradable"].fillna(False).to_numpy(dtype=bool)
-    return has_prices
-
-
 def execution_prices(bars: pd.DataFrame) -> ExecutionPrices:
     """Prices orders fill at: raw (with dividends and splits) when available."""
     trad = tradable_mask(bars)
-    raw = all(c in bars.columns for c in RAW_EXEC_COLUMNS)
-    if raw:
-        raw_prices = bars.loc[trad, ["raw_open", "raw_close"]].to_numpy(dtype=float)
-        raw = bool((np.isfinite(raw_prices) & (raw_prices > 0)).all())
+    raw = has_raw(bars)
     if raw:
         o, c = bars["raw_open"], bars["raw_close"]
         div = bars["dividend"].where(np.isfinite(bars["dividend"]) & (bars["dividend"] > 0), 0.0)

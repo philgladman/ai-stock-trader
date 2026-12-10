@@ -17,14 +17,15 @@ import json
 import logging
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from trader.data.calendar import _calendar, align_to_calendar
+from trader.data.calendar import _calendar, align_to_calendar, before_date, before_date_mask
+from trader.data.parquet import read_daily_table
 
 log = logging.getLogger(__name__)
 
@@ -147,12 +148,21 @@ def parse_fred_csv(text: str, series: str = DTB3) -> pd.Series:
     return out.sort_index()
 
 
-def download_fred(series: str = DTB3, timeout: float = 30.0) -> pd.Series:
+def download_fred(
+    series: str = DTB3,
+    timeout: float = 30.0,
+    *,
+    cut_before: date | str | pd.Timestamp | None = None,
+) -> pd.Series:
     url = FRED_CSV_URL.format(series=series)
+    if cut_before is not None:
+        through = pd.Timestamp(cut_before).normalize() - pd.Timedelta(days=1)
+        url += f"&coed={through.date()}"
     # Default urllib User-Agent on purpose: FRED's CDN stalls some custom agents.
     with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310 (fixed https URL)
         text = resp.read().decode()
-    return parse_fred_csv(text, series)
+    rate = parse_fred_csv(text, series)
+    return before_date(rate, cut_before) if cut_before is not None else rate
 
 
 def write_rate(path: Path, rate: pd.Series, source: str) -> dict[str, Any]:
@@ -180,10 +190,10 @@ def write_rate(path: Path, rate: pd.Series, source: str) -> dict[str, Any]:
     return meta
 
 
-def read_rate(path: Path) -> tuple[pd.Series, dict[str, Any]]:
-    import pyarrow.parquet as pq
-
-    table = pq.read_table(path)
+def read_rate(
+    path: Path, *, cut_before: date | str | pd.Timestamp | None = None
+) -> tuple[pd.Series, dict[str, Any]]:
+    table = read_daily_table(path, cut_before)
     meta = json.loads((table.schema.metadata or {}).get(_META_KEY, b"{}"))
     df = table.to_pandas()
     s = df["rate_pct"].astype(float)
@@ -225,14 +235,23 @@ def load_cash_rate(
     tolerance_bps: float = 10.0,
     max_ffill: int = 5,
     calendar: str = "XNYS",
+    *,
+    cut_before: date | str | pd.Timestamp | None = None,
 ) -> CashRate:
     """DTB3 cash returns on ``sessions``, cached under ``<cache_dir>/fred/``.
 
     Online, the series is refreshed (FRED revises little, but appends daily).
     An unavailable or incomplete FRED response falls back to the cache, then
     to ``irx`` (Yahoo ^IRX close, percent) for exploratory research when fully
-    covered. ``irx`` is also the cross-check when given.
+    covered. ``irx`` is also the cross-check when given. A ``cut_before`` bounds
+    both sources and leaves the shared rate cache untouched.
     """
+    if cut_before is not None:
+        sessions = sessions[before_date_mask(sessions, cut_before)]
+        if len(sessions) == 0:
+            raise ValueError("no cash sessions before the research cutoff")
+        if irx is not None:
+            irx = before_date(irx, cut_before)
     path = fred_cache_path(cache_dir)
     failure: ValueError | None = None
 
@@ -255,7 +274,10 @@ def load_cash_rate(
 
     if not offline and (refresh or not path.exists()):
         try:
-            rate = download_fred(DTB3)
+            if cut_before is None:
+                rate = download_fred(DTB3)
+            else:
+                rate = before_date(download_fred(DTB3, cut_before=cut_before), cut_before)
         except Exception as exc:  # network or format failure
             log.warning("FRED %s download failed (%s); trying the cache", DTB3, type(exc).__name__)
         else:
@@ -265,10 +287,11 @@ def load_cash_rate(
                 failure = exc
                 log.warning("FRED %s download has insufficient coverage; trying the cache", DTB3)
             else:
-                fresh.meta = write_rate(path, rate, "fred")
+                if cut_before is None:
+                    fresh.meta = write_rate(path, rate, "fred")
                 return fresh
     if path.exists():
-        rate, meta = read_rate(path)
+        rate, meta = read_rate(path, cut_before=cut_before)
         try:
             return fred_cash(rate, meta)
         except ValueError as exc:

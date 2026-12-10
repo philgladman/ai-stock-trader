@@ -38,7 +38,9 @@ import pyarrow.parquet as pq
 
 from trader import __version__
 from trader.config import DataConfig
-from trader.data.prices import RAW_COLUMNS, corporate_actions, has_raw
+from trader.data.calendar import before_date
+from trader.data.parquet import read_daily_table
+from trader.data.prices import RAW_COLUMNS, RawPriceSchemaError, corporate_actions, has_raw
 from trader.data.quality import QualityReport, clean_bars, last_closed_session
 from trader.data.snapshots import bars_hash, snapshot_hash, store_object
 
@@ -113,7 +115,7 @@ def validate_bars(bars: pd.DataFrame, ticker: str = "?") -> pd.DataFrame:
     missing = [c for c in BAR_COLUMNS if c not in bars.columns]
     if missing:
         raise ValueError(f"{ticker}: bars missing columns {missing}")
-    cols = BAR_COLUMNS + (RAW_COLUMNS if has_raw(bars) else [])
+    cols = BAR_COLUMNS + ([c for c in RAW_COLUMNS if c in bars] if has_raw(bars) else [])
     out = bars[cols].astype("float64").copy()
     idx = pd.DatetimeIndex(out.index)
     if idx.tz is not None:
@@ -194,8 +196,8 @@ def write_bars(
     return meta
 
 
-def read_bars(path: Path) -> BarFile:
-    table = pq.read_table(path)
+def read_bars(path: Path, *, cut_before: date | str | pd.Timestamp | None = None) -> BarFile:
+    table = read_daily_table(path, cut_before)
     raw = (table.schema.metadata or {}).get(META_KEY)
     meta = json.loads(raw) if raw else {}
     return BarFile(table.to_pandas(), meta)
@@ -343,7 +345,12 @@ def _overlap_matches(old: pd.DataFrame, new: pd.DataFrame) -> bool:
     common = old.index.intersection(new.index)
     if len(common) == 0:
         return False
-    cols = ["open", "close"] + (RAW_COLUMNS if has_raw(old) and has_raw(new) else [])
+    raw = has_raw(old)
+    if raw != has_raw(new):
+        return False
+    cols = ["open", "close"]
+    if raw:
+        cols.extend(c for c in RAW_COLUMNS if c in old and c in new)
     a = old.loc[common, cols].to_numpy()
     b = new.loc[common, cols].to_numpy()
     return bool(np.allclose(a, b, rtol=OVERLAP_RTOL, atol=0.0, equal_nan=True))
@@ -359,6 +366,7 @@ def load_bars_report(
     offline: bool = False,
     trading_mode: str = "paper",
     *,
+    cut_before: date | str | pd.Timestamp | None = None,
     now: pd.Timestamp | None = None,
     fetch: Fetch | None = None,
     sleep: Callable[[float], None] = time.sleep,
@@ -376,29 +384,45 @@ def load_bars_report(
       ``DownloadError`` after every other ticker has been written.
 
     Explicit ``data.start``/``data.end`` trim the returned frames to that range.
+    A ``cut_before`` bounds reads and downloads without changing the requested
+    start or writing the bounded download back to the shared working cache.
     """
     tickers = list(dict.fromkeys(tickers))
     now = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
     if now.tz is None:
         now = now.tz_localize("America/New_York")
-    fetch = fetch or _source_fetch(cfg, trading_mode)
     report = LoadReport()
     start, end = requested_range(cfg, now)
     closed = last_closed_session(now, cfg.calendar)
     target = min(_expected_last(end, cfg.calendar), closed) if end is not None else closed
+    cut = pd.Timestamp(cut_before).tz_localize(None).normalize() if cut_before is not None else None
+    if cut is not None and target >= cut:
+        target = _expected_last(cut - pd.Timedelta(days=1), cfg.calendar)
     bounded_start = (cfg.start is not None or end is not None) and start is not None
     first = _expected_first(start, cfg.calendar) if bounded_start and start is not None else None
-    if first is not None and first > target:
+    if (first is not None and first > target) or (
+        cut is not None and start is not None and start > target
+    ):
         raise RangeMismatchError("no closed sessions inside the requested range")
     fetch_end = (target + pd.Timedelta(days=1)).date()  # vendors treat end as exclusive
+    fetch = fetch or _source_fetch(cfg, trading_mode)
 
     def coverage(bars: pd.DataFrame, meta: dict[str, Any]) -> tuple[bool, bool]:
+        # Range coverage is based on dated observations. Whether a priced row
+        # can execute is a separate decision for the replay's price basis.
         prices = bars.loc[_price_rows(bars)]
         if prices.empty:
             return False, False
         start_ok = _covers_start(meta, prices, start) if first is None else first in prices.index
         end_ok = target in prices.index if end is not None else prices.index[-1] >= target
         return start_ok, end_ok
+
+    def prepare(
+        frame: pd.DataFrame, ticker: str, as_of: pd.Timestamp | None
+    ) -> tuple[pd.DataFrame, QualityReport]:
+        if cut is not None:
+            frame = before_date(frame, cut)
+        return clean_bars(validate_bars(frame, ticker), ticker, as_of, cfg.calendar)
 
     out: dict[str, pd.DataFrame] = {}
     cached: dict[str, pd.DataFrame] = {}
@@ -411,14 +435,21 @@ def load_bars_report(
         if not path.exists():
             full.append(t)
             continue
-        bf = read_bars(path)
+        bf = read_bars(path, cut_before=cut)
         as_of = pd.Timestamp(bf.meta["downloaded_at"]) if bf.meta.get("downloaded_at") else None
-        bars, q = clean_bars(validate_bars(bf.bars, t), t, as_of, cfg.calendar)
+        try:
+            bars, q = prepare(bf.bars, t, as_of)
+        except RawPriceSchemaError:
+            if offline:
+                mismatched[t] = "cache has an incomplete raw execution schema"
+            else:
+                full.append(t)
+            continue
         cached[t] = bars
         start_ok, end_ok = coverage(bars, bf.meta)
         cache_coverage[t] = (start_ok, end_ok)
         report.quality[t] = q
-        if refresh:
+        if refresh and not (offline and cut is not None):
             full.append(t)
             continue
         if cfg.source == "yahoo" and "raw_prices" not in bf.meta:
@@ -465,8 +496,18 @@ def load_bars_report(
 
     fetched_at = now.tz_convert("UTC").to_pydatetime()
 
+    def prepare_download(t: str, raw: pd.DataFrame) -> tuple[pd.DataFrame, QualityReport] | None:
+        try:
+            return prepare(raw, t, now)
+        except RawPriceSchemaError:
+            report.failures[t] = "download has an incomplete raw execution schema"
+            return None
+
     def save(t: str, raw: pd.DataFrame, status: str) -> None:
-        bars, q = clean_bars(validate_bars(raw, t), t, now, cfg.calendar)
+        prepared = prepare_download(t, raw)
+        if prepared is None:
+            return
+        bars, q = prepared
         if not _price_rows(bars).any():
             report.failures[t] = "no usable bars after quality checks"
             return
@@ -477,17 +518,18 @@ def load_bars_report(
                 f"through {_iso(target)}"
             )
             return
-        write_bars(
-            cache_path(cfg.cache_dir, cfg.source, t),
-            bars,
-            t,
-            cfg.source,
-            requested_start=start,
-            requested_end=end,
-            quality=q,
-            snapshot_dir=cfg.snapshot_dir,
-            downloaded_at=fetched_at,
-        )
+        if cut is None:
+            write_bars(
+                cache_path(cfg.cache_dir, cfg.source, t),
+                bars,
+                t,
+                cfg.source,
+                requested_start=start,
+                requested_end=end,
+                quality=q,
+                snapshot_dir=cfg.snapshot_dir,
+                downloaded_at=fetched_at,
+            )
         out[t] = bars
         report.quality[t] = q
         report.status[t] = status
@@ -501,7 +543,7 @@ def load_bars_report(
         return frames
 
     # An end-only finite period is anchored to the requested end, not today.
-    full_start = start.date() if bounded_start and start is not None else None
+    full_start = start.date() if start is not None and (bounded_start or cut is not None) else None
     for t, raw in run(full, full_start).items():
         save(t, raw, "full")
     # incremental updates, grouped by the date they resume from
@@ -511,7 +553,10 @@ def load_bars_report(
     redo: list[str] = []
     for since, names in sorted(by_since.items()):
         for t, raw in run(names, since).items():
-            fresh, _ = clean_bars(validate_bars(raw, t), t, now, cfg.calendar)
+            prepared = prepare_download(t, raw)
+            if prepared is None:
+                continue
+            fresh, _ = prepared
             old = cached[t]
             if not _overlap_matches(old, fresh):
                 redo.append(t)  # history re-adjusted: start over

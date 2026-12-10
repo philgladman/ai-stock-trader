@@ -13,6 +13,7 @@ from datetime import date
 
 import pandas as pd
 
+from trader.data.calendar import before_date
 from trader.data.prices import corporate_actions, from_yahoo
 
 
@@ -43,6 +44,8 @@ def download_bars(
             df = raw[t]
         else:
             df = raw
+        if end is not None:
+            df = before_date(df, end)
         df = df.rename(columns=str.lower)
         usable = df[["open", "close"]].notna().any(axis=1)
         actions = corporate_actions(df, "dividends", "stock splits")

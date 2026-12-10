@@ -40,6 +40,7 @@ from trader.cv import (
     purged_train_indices,
     walk_forward_plan,
 )
+from trader.data.calendar import before_date, before_date_mask, local_session_dates
 from trader.data.rates import CashRate, annualised, zero_cash
 from trader.data.store import bars_hash
 from trader.dataset import Dataset, make_dataset
@@ -86,7 +87,7 @@ def _fit_predict(
     return model, pred
 
 
-def score_window(
+def _score_window(
     ds: Dataset,
     train: np.ndarray,
     test: np.ndarray,
@@ -284,6 +285,18 @@ def walk_forward(
 ) -> dict:
     """Purged walk-forward. Folds pick the model for each date; results come from
     one continuous ledger over the whole out-of-sample period."""
+    pre = load_prereg()
+    cut = pd.Timestamp(pre.holdout_start)
+    dates = _require_research_dataset(ds, cut, "walk-forward beyond the pinned development period")
+    dev_end, holdout_start = _dataset_bounds(ds, cfg)
+    pinned_dev_end = dev_end_by_date(dates, pd.Timestamp(pre.dev_oos_end))
+    bounds = (min(dev_end, pinned_dev_end), holdout_start)
+    if benchmark_bars is not None:
+        benchmark_bars = before_date(benchmark_bars, cut)
+    if cash is not None:
+        covered = before_date(cash.returns, cut)
+        if len(covered) != len(cash.returns):
+            cash = CashRate(covered, cash.source)
     plan = walk_forward_plan(
         len(ds.X),
         ds.label_end,
@@ -292,9 +305,9 @@ def walk_forward(
         cfg.cv.min_train_fraction,
         cfg.embargo,
         cfg.cv.holdout_bars,
-        bounds=ds.bounds,
+        bounds=bounds,
     )
-    windows = [score_window(ds, f.train, f.test, cfg, benchmark_bars) for f in plan.folds]
+    windows = [_score_window(ds, f.train, f.test, cfg, benchmark_bars) for f in plan.folds]
     folds = [{"fold": i + 1, **w.metrics} for i, w in enumerate(windows)]
     df = pd.DataFrame(folds)
     test_idx = np.concatenate([f.test for f in plan.folds])
@@ -344,6 +357,34 @@ def research_dataset(
     dev_end = dev_end_by_date(pd.DatetimeIndex(ds.X.index), pd.Timestamp(pre.dev_oos_end))
     ds.bounds = (dev_end, len(ds.X))
     return ds
+
+
+def _require_research_dataset(ds: Dataset, cut: pd.Timestamp, operation: str) -> pd.DatetimeIndex:
+    for index in (ds.X.index, ds.y.index, ds.bars.index, *(f.index for f in ds.inputs.values())):
+        if not before_date_mask(index, cut).all():
+            raise FrozenCandidateRequiredError(operation)
+    if not ds.X.index.equals(ds.y.index) or not ds.X.index.equals(ds.bars.index):
+        raise ValueError("research features, labels and bars must share the same index")
+    dates = local_session_dates(ds.X.index)
+    if not dates.is_unique or not dates.is_monotonic_increasing:
+        raise ValueError("research dates must be unique and chronological")
+    if ds.label_end.shape != (len(dates),) or not np.issubdtype(ds.label_end.dtype, np.integer):
+        raise ValueError("research label endpoints must be integer positions on the date index")
+    decisions = np.flatnonzero(ds.has_label)
+    endpoints = ds.label_end[decisions]
+    if (endpoints <= decisions).any() or (endpoints >= len(dates)).any():
+        raise FrozenCandidateRequiredError(operation)
+    return dates
+
+
+def _dataset_bounds(ds: Dataset, cfg: Config) -> tuple[int, int]:
+    bounds = ds.bounds
+    if bounds is None:
+        bounds = holdout_bounds(len(ds.X), cfg.cv.holdout_bars, cfg.embargo)
+    dev_end, holdout_start = bounds
+    if not 0 <= dev_end <= holdout_start <= len(ds.X):
+        raise ValueError("invalid research dataset bounds")
+    return bounds
 
 
 def _git_sha() -> str | None:
@@ -430,6 +471,8 @@ def evaluate_config(
     if trial_class != EXPLORATORY:
         raise FrozenCandidateRequiredError("non-exploratory evaluate_config")
     _require_cash(cfg, cash)
+    cut = pd.Timestamp(load_prereg().holdout_start)
+    bars = {ticker: before_date(frame, cut) for ticker, frame in bars.items()}
     bench = bars.get(cfg.benchmark) if cfg.benchmark else None
     with tracked_run(cfg, "evaluate", git_sha=_git_sha(), data_snapshot=data_snapshot) as run:
         results = []
@@ -497,22 +540,16 @@ def train_and_save(ds: Dataset, cfg: Config, include_holdout: bool = False) -> P
     """
     if include_holdout:
         raise FrozenCandidateRequiredError("train_and_save(include_holdout=True)")
-    if ds.bounds is not None:
-        dev_end, holdout_start = ds.bounds
-    else:
-        dev_end, holdout_start = holdout_bounds(len(ds.X), cfg.cv.holdout_bars, cfg.embargo)
+    pre = load_prereg()
+    cut = pd.Timestamp(pre.holdout_start)
+    operation = "training beyond the pinned development period"
+    dates = _require_research_dataset(ds, cut, operation)
+    dev_end, holdout_start = _dataset_bounds(ds, cfg)
     train = purged_train_indices(dev_end, holdout_start, ds.label_end, cfg.embargo, ds.has_label)
     if len(train) == 0:
         raise ValueError("no labeled development rows are available for training")
-    pre = load_prereg()
-    dates = pd.DatetimeIndex(ds.X.index)
-    label_end = ds.label_end[train]
-    if (
-        (dates[train] > pd.Timestamp(pre.dev_oos_end)).any()
-        or (label_end >= len(dates)).any()
-        or (dates[label_end] >= pd.Timestamp(pre.holdout_start)).any()
-    ):
-        raise FrozenCandidateRequiredError("training beyond the pinned development period")
+    if (dates[train] > pd.Timestamp(pre.dev_oos_end)).any():
+        raise FrozenCandidateRequiredError(operation)
     model = make_model(cfg.model.name, cfg.model.params, cfg.model.random_state)
     model.fit(ds.X.iloc[train], ds.y.iloc[train].astype(int))
     code = code_hash()
