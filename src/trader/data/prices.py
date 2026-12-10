@@ -27,10 +27,42 @@ PRICE = ["open", "high", "low", "close"]
 RAW_PRICE = [f"raw_{c}" for c in PRICE]
 ACTION_COLUMNS = ["dividend", "split"]
 RAW_COLUMNS = [*RAW_PRICE, *ACTION_COLUMNS]
+RAW_EXEC_COLUMNS = ("raw_open", "raw_close", "dividend", "split")
+
+
+class RawPriceSchemaError(ValueError):
+    """A partially populated raw execution schema cannot be treated as adjusted-only."""
 
 
 def has_raw(bars: pd.DataFrame) -> bool:
-    return all(c in bars.columns for c in RAW_COLUMNS)
+    """Check the execution schema without treating price gaps as adjusted-only data."""
+    if not any(c in bars.columns for c in RAW_COLUMNS):
+        return False
+    missing = [c for c in RAW_EXEC_COLUMNS if c not in bars.columns]
+    if missing:
+        raise RawPriceSchemaError(f"incomplete raw execution schema: missing {missing}")
+    return True
+
+
+def tradable_mask(bars: pd.DataFrame) -> np.ndarray:
+    """Whether each session has valid prices on its frame's execution basis."""
+    cols = ["open", "close"]
+    if has_raw(bars):
+        cols.extend(("raw_open", "raw_close"))
+    prices = bars[cols].to_numpy(dtype=float)
+    usable = (np.isfinite(prices) & (prices > 0)).all(axis=1)
+    if "tradable" in bars.columns:
+        usable &= bars["tradable"].fillna(False).to_numpy(dtype=bool)
+    return usable
+
+
+def corporate_actions(
+    bars: pd.DataFrame, dividend: str = "dividend", split: str = "split"
+) -> pd.Series:
+    """Mask rows carrying a usable dividend or split, even without prices."""
+    div = bars.get(dividend, pd.Series(0.0, index=bars.index)).astype(float)
+    ratio = bars.get(split, pd.Series(1.0, index=bars.index)).astype(float)
+    return (div.gt(0) & div.lt(float("inf"))) | (ratio.gt(0) & ratio.lt(float("inf")) & ratio.ne(1))
 
 
 def later_split_factor(split: pd.Series) -> pd.Series:
@@ -51,8 +83,9 @@ def from_yahoo(raw: pd.DataFrame) -> pd.DataFrame:
     close = raw["close"].astype(float)
     ratio = raw["adj close"].astype(float) / close
     split = raw.get("stock splits", pd.Series(0.0, index=raw.index)).astype(float)
-    split = split.where(split > 0, 1.0).fillna(1.0)
-    div = raw.get("dividends", pd.Series(0.0, index=raw.index)).astype(float).fillna(0.0)
+    split = split.where(np.isfinite(split) & (split > 0), 1.0)
+    div = raw.get("dividends", pd.Series(0.0, index=raw.index)).astype(float)
+    div = div.where(np.isfinite(div) & (div > 0), 0.0)
     factor = later_split_factor(split)
     out = pd.DataFrame(index=raw.index)
     for c in PRICE:
@@ -82,7 +115,8 @@ def adjusted_from_raw(bars: pd.DataFrame) -> pd.DataFrame:
     factor = np.append(rev[1:], 1.0)
     out = pd.DataFrame(index=bars.index)
     for c in PRICE:
-        out[c] = bars[f"raw_{c}"].to_numpy(dtype=float) * factor
+        if f"raw_{c}" in bars:
+            out[c] = bars[f"raw_{c}"].to_numpy(dtype=float) * factor
     return out
 
 

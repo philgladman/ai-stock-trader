@@ -17,8 +17,15 @@ from trader.dataset import make_dataset
 from trader.evaluate import (
     holdout_dataset,
     research_dataset,
-    score_holdout,
     train_and_save,
+)
+from trader.holdout_guard import (
+    FrozenCandidateRequiredError,
+    HoldoutAlreadyScoredError,
+    claim_holdout,
+    pinned_key,
+    record_result,
+    scored,
 )
 from trader.prereg import load_prereg
 from trader.trials import EXPLORATORY, PHASE2, TrialSet, collect_trials, dsr_inputs
@@ -201,21 +208,191 @@ def test_refresh_cannot_reopen_the_pinned_holdout(tmp_path, pinned_in_sample):
     assert a.bounds is not None and b.bounds is not None
     assert a.X.index[a.bounds[0] - 1] <= pd.Timestamp("2017-12-29")
 
-    ha = holdout_dataset("AAA", base, cfg, cfg.features.context)
-    hb = holdout_dataset("AAA", longer, cfg, cfg.features.context)
-    end = pd.Timestamp("2018-06-29")
-    assert ha.bars.index[-1] <= end and hb.bars.index[-1] <= end
-    assert ha.bars.index[ha.bounds[1]] >= cut and hb.bars.index[hb.bounds[1]] >= cut
+    with pytest.raises(FrozenCandidateRequiredError, match="frozen Phase 2 candidate runner"):
+        holdout_dataset("AAA", longer, cfg, cfg.features.context)
 
 
-def test_train_include_holdout_is_refused_until_scored(tmp_path, pinned_in_sample, cash):
+def test_train_include_holdout_is_refused_even_with_a_completed_claim(tmp_path, universe):
     cfg = _cfg(tmp_path)
-    universe = {"AAA": make_bars(), "SPY": make_bars(seed=1), "^VIX": make_bars(seed=2)}
-    ds = holdout_dataset("AAA", universe, cfg, cfg.features.context)
-    with pytest.raises(RuntimeError, match="scored once"):
+    ds = make_dataset("AAA", universe, cfg, cfg.features.context)
+    with claim_holdout(cfg.experiment_hash(), {}) as claim:
+        record_result({"tickers": {"AAA": {"net_return": 0.02}}}, claim=claim)
+    assert scored()
+    with pytest.raises(FrozenCandidateRequiredError, match="frozen Phase 2 candidate runner"):
         train_and_save(ds, cfg, include_holdout=True)
-    score_holdout({"AAA": ds}, cfg, cash=cash)
-    assert train_and_save(ds, cfg, include_holdout=True).exists()
+    assert not cfg.artifacts_dir.exists()
+
+
+@pytest.mark.parametrize("crossing", ["fit date", "label end"])
+def test_train_refuses_dataset_bounds_that_would_reach_the_holdout(
+    tmp_path, universe, pinned_in_sample, crossing
+):
+    cfg = _cfg(tmp_path)
+    ds = make_dataset("AAA", universe, cfg, cfg.features.context)
+    if crossing == "fit date":
+        ds.bounds = (len(ds.X), len(ds.X))
+    else:
+        dev_end = ds.X.index.searchsorted(pd.Timestamp("2017-12-29"), side="right")
+        decision = ds.X.index.searchsorted(pd.Timestamp("2017-12-01"))
+        assert ds.has_label[decision]
+        ds.label_end[decision] = ds.X.index.searchsorted(pd.Timestamp("2018-02-12"))
+        ds.bounds = (dev_end, len(ds.X))
+
+    with pytest.raises(FrozenCandidateRequiredError, match="pinned development period"):
+        train_and_save(ds, cfg)
+
+    assert not cfg.artifacts_dir.exists()
+
+
+@pytest.mark.parametrize("forged_bounds", [False, True])
+def test_walk_forward_refuses_holdout_dates_before_any_fit(
+    tmp_path, universe, pinned_in_sample, monkeypatch, forged_bounds
+):
+    import trader.evaluate as ev
+
+    cfg = _cfg(tmp_path)
+    cfg.backtest.cash = "zero"
+    ds = make_dataset("AAA", universe, cfg, cfg.features.context)
+    assert ds.X.index[-1] >= pd.Timestamp(pinned_in_sample.holdout_start)
+    if forged_bounds:
+        ds.bounds = (len(ds.X), len(ds.X))
+
+    def unexpected_fit(*args, **kwargs):
+        pytest.fail("walk-forward touched the estimator for a dataset with protected dates")
+
+    monkeypatch.setattr(ev, "_fit_predict", unexpected_fit)
+    with pytest.raises(FrozenCandidateRequiredError):
+        ev.walk_forward(ds, cfg)
+
+
+def test_walk_forward_clamps_forged_oos_bounds_to_the_pinned_dev_end(
+    tmp_path, universe, pinned_in_sample, monkeypatch
+):
+    import trader.evaluate as ev
+
+    cfg = _cfg(tmp_path)
+    cfg.backtest.cash = "zero"
+    cfg.backtest.n_random = 0
+    ds = research_dataset("AAA", universe, cfg, cfg.features.context)
+    dev_end = pd.Timestamp(pinned_in_sample.dev_oos_end)
+    assert dev_end < ds.X.index[-1] < pd.Timestamp(pinned_in_sample.holdout_start)
+    ds.bounds = (len(ds.X), len(ds.X))
+
+    def predict(dataset, train, test, cfg):
+        assert dataset.X.index[train].max() <= dev_end
+        assert dataset.X.index[test].max() <= dev_end
+        return None, pd.Series(0.0, index=dataset.X.index[test])
+
+    monkeypatch.setattr(ev, "_fit_predict", predict)
+    report = ev.walk_forward(ds, cfg)
+    assert report["summary"]["oos_end"] == dev_end.date().isoformat()
+
+
+def test_walk_forward_refuses_a_development_label_ending_past_retained_rows(
+    tmp_path, universe, pinned_in_sample, monkeypatch
+):
+    import trader.evaluate as ev
+
+    cfg = _cfg(tmp_path)
+    cfg.backtest.cash = "zero"
+    ds = research_dataset("AAA", universe, cfg, cfg.features.context)
+    assert ds.X.index.equals(ds.y.index) and ds.X.index.equals(ds.bars.index)
+    assert ds.X.index[-1] < pd.Timestamp(pinned_in_sample.holdout_start)
+    decision_date = ds.y.first_valid_index()
+    assert decision_date is not None and decision_date <= pd.Timestamp(pinned_in_sample.dev_oos_end)
+    decision = ds.X.index.get_loc(decision_date)
+    assert ds.label_end[decision] < len(ds.X)
+    ds.label_end[decision] = len(ds.X)
+
+    def unexpected_fit(*args, **kwargs):
+        pytest.fail("walk-forward fitted a dataset with a label beyond its retained rows")
+
+    monkeypatch.setattr(ev, "_fit_predict", unexpected_fit)
+    with pytest.raises(FrozenCandidateRequiredError, match="pinned development period"):
+        ev.walk_forward(ds, cfg)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["evaluate", "--phase2", "--json", "result.json"],
+        ["holdout"],
+        ["holdout", "--force"],
+        ["train", "--include-holdout"],
+    ],
+)
+def test_cli_refuses_frozen_commands_before_loading_or_claiming(
+    args, tmp_path, monkeypatch, capsys
+):
+    from trader import cli, holdout_guard
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("the disabled command touched a configuration, input or output")
+
+    monkeypatch.chdir(tmp_path)
+    for name in ("_config", "_load", "_cash", "_snapshot", "record_snapshot"):
+        monkeypatch.setattr(cli, name, unexpected)
+    monkeypatch.setattr(holdout_guard, "claim_holdout", unexpected)
+
+    assert cli.main(args) == 2
+    output = capsys.readouterr()
+    assert "requires the frozen Phase 2 candidate runner" in output.err
+    assert output.out == ""
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_interrupted_claim_remains_consumed_but_unscored(tmp_path):
+    log = tmp_path / "holdout.jsonl"
+    with (
+        pytest.raises(RuntimeError, match="simulated interruption"),
+        claim_holdout("exp", {}, path=log),
+    ):
+        raise RuntimeError("simulated interruption")
+
+    assert not scored(log)
+    with pytest.raises(HoldoutAlreadyScoredError), claim_holdout("other", {}, path=log):
+        pytest.fail("the interrupted claim must still consume the one-shot holdout")
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_only_an_unforced_completed_claim_is_scored(tmp_path, force):
+    log = tmp_path / "holdout.jsonl"
+    with claim_holdout("exp", {}, force=force, path=log) as claim:
+        assert claim["forced"] is force
+        assert not scored(log)
+        record_result({"tickers": {"AAA": {"net_return": 0.02}}}, path=log, claim=claim)
+
+    claim_record, result_record = [json.loads(line) for line in log.read_text().splitlines()]
+    assert claim_record["claim_id"] == result_record["claim_id"]
+    assert claim_record["experiment"] == result_record["experiment"] == "exp"
+    assert result_record["forced"] is force
+    assert scored(log) is not force
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"claim_id": None},
+        {"claim_id": "a-different-claim"},
+        {"experiment": "a-different-experiment"},
+        {"holdout_start": "1999-01-01"},
+    ],
+)
+def test_unrelated_result_does_not_confirm_a_claim(tmp_path, overrides):
+    log = tmp_path / "holdout.jsonl"
+    with claim_holdout("exp", {}, path=log) as claim:
+        result = {
+            "record": "result",
+            **pinned_key(),
+            "experiment": "exp",
+            "forced": False,
+            "claim_id": claim["claim_id"],
+            "tickers": {"AAA": {"net_return": 0.02}},
+        } | overrides
+        with log.open("a") as fh:
+            fh.write(json.dumps(result) + "\n")
+
+    assert not scored(log)
 
 
 def _try_claim(root: str, start_flag: str, out: str) -> None:
@@ -280,11 +457,12 @@ def test_exploratory_headline_dsr_is_all_trials_deflated(tmp_path):
     assert s["dsr"] == s["dsr_all_trials"]
     assert s["dsr"] < s["dsr_phase2_only"]  # deflated by the 33 committed exploratory trials
 
-    (p2,), _, _ = evaluate_config(
-        cfg, universe, cfg.features.context, cash=cash, trial_class=PHASE2
-    )
-    s = p2["summary"]
-    assert s["trial_class"] == "phase2" and s["dsr_headline"] == "phase2_only"
-    assert s["n_trials"] == s["n_trials_phase2"] == 1
-    assert s["dsr"] == s["dsr_phase2_only"]
-    assert s["n_trials_all"] >= 34 and 0 <= s["dsr_all_trials"] <= 1
+
+@pytest.mark.parametrize("trial_class", [PHASE2, "unknown"])
+def test_evaluate_config_refuses_non_exploratory_before_writing(tmp_path, trial_class):
+    from trader.evaluate import evaluate_config
+
+    cfg = _cfg(tmp_path)
+    with pytest.raises(FrozenCandidateRequiredError, match="frozen Phase 2 candidate runner"):
+        evaluate_config(cfg, {}, {}, trial_class=trial_class)
+    assert list(tmp_path.iterdir()) == []

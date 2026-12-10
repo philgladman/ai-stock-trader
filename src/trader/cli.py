@@ -18,18 +18,20 @@ from pathlib import Path
 import pandas as pd
 
 from trader.config import Config, load_config
+from trader.data.calendar import sessions
 from trader.data.quality import flag_bars
 from trader.data.rates import IRX, CashRate, load_cash_rate
 from trader.data.snapshots import record_snapshot
 from trader.data.store import DownloadError, cache_info, load_bars, load_bars_report
 from trader.dataset import make_dataset
 from trader.features.build import required_context
+from trader.holdout_guard import FrozenCandidateRequiredError
 from trader.prereg import load_prereg
 from trader.redact import redact
 from trader.tracking import display_uri
 
 
-def _load(cfg: Config, args: argparse.Namespace) -> tuple[dict, dict]:
+def _load(cfg: Config, args: argparse.Namespace, cut_before: pd.Timestamp) -> tuple[dict, dict]:
     if cfg.data.source == "alpaca":
         logging.getLogger(__name__).warning(
             "data.source alpaca uses the free IEX feed (a small share of consolidated "
@@ -46,40 +48,30 @@ def _load(cfg: Config, args: argparse.Namespace) -> tuple[dict, dict]:
         refresh=getattr(args, "refresh", False),
         offline=args.offline,
         trading_mode=cfg.trading.mode,
+        cut_before=cut_before,
     )
     return bars, context
-
-
-def before_holdout(frames: dict, end: pd.Timestamp) -> dict:
-    """Drop rows dated on or after ``end`` (the pinned holdout start)."""
-    return {t: f.loc[f.index < end] for t, f in frames.items()}
 
 
 def _cash(
     cfg: Config,
     args: argparse.Namespace,
     bars: dict,
-    end: pd.Timestamp | None = None,
+    cut_before: pd.Timestamp,
 ) -> CashRate | None:
-    """FRED DTB3 cash returns on the sessions spanned by ``bars`` (None if disabled).
-
-    ``end`` cuts the sessions (research paths pass the pinned holdout start).
-    """
+    """FRED DTB3 cash returns on the research sessions spanned by ``bars``."""
     if cfg.backtest.cash != "dtb3":
         return None
-    from trader.data.calendar import sessions
-
-    if end is not None:
-        bars = before_holdout(bars, end)
-
     first = min(b.index[0] for b in bars.values() if len(b))
     last = max(b.index[-1] for b in bars.values() if len(b))
     irx = None
     if cfg.data.source == "yahoo":  # cross-check / fallback; never fatal
         try:
-            irx = load_bars([IRX], cfg.data, offline=args.offline)[IRX]["close"]
+            irx = load_bars([IRX], cfg.data, offline=args.offline, cut_before=cut_before)[IRX][
+                "close"
+            ]
         except Exception as exc:
-            logging.getLogger(__name__).warning("no ^IRX cross-check: %s", exc)
+            logging.getLogger(__name__).warning("no ^IRX cross-check: %s", type(exc).__name__)
     return load_cash_rate(
         sessions(first, last, cfg.data.calendar),
         cfg.data.cache_dir,
@@ -87,6 +79,8 @@ def _cash(
         irx=irx,
         tolerance_bps=cfg.backtest.cash_crosscheck_bps,
         max_ffill=cfg.data.max_ffill_days,
+        calendar=cfg.data.calendar,
+        cut_before=cut_before,
     )
 
 
@@ -134,7 +128,9 @@ def _fmt(df: pd.DataFrame, pct_cols: list[str]) -> str:
         if c in out:
             out[c] = out[c].map(lambda v: f"{v * 100:+.2f}%" if pd.notna(v) else "n/a")
     if "random_p_value" in out:  # resolves to 1/(n+1); two decimals would print 0.00
-        out["random_p_value"] = out["random_p_value"].map(lambda v: f"{v:.3f}")
+        out["random_p_value"] = out["random_p_value"].map(
+            lambda v: f"{v:.3f}" if pd.notna(v) else "n/a"
+        )
     return out.to_string(index=False, float_format=lambda v: f"{v:.2f}")
 
 
@@ -168,8 +164,7 @@ def cmd_download(args: argparse.Namespace) -> int:
 
 def cmd_features(args: argparse.Namespace) -> int:
     cfg = _config(args)
-    bars, context = _load(cfg, args)
-    bars = before_holdout(bars, pd.Timestamp(load_prereg().holdout_start))
+    bars, context = _load(cfg, args, pd.Timestamp(load_prereg().holdout_start))
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     for t in cfg.tickers:
@@ -182,16 +177,17 @@ def cmd_features(args: argparse.Namespace) -> int:
 
 
 def cmd_evaluate(args: argparse.Namespace) -> int:
+    if args.phase2:
+        raise FrozenCandidateRequiredError("trader evaluate --phase2")
+
     from trader.evaluate import evaluate_config, trials_path
 
     cfg = _config(args)
-    bars, context = _load(cfg, args)
     holdout_start = pd.Timestamp(load_prereg().holdout_start)
-    bars = before_holdout(bars, holdout_start)
-    cash = _cash(cfg, args, bars, end=holdout_start)
+    bars, context = _load(cfg, args, holdout_start)
+    cash = _cash(cfg, args, bars, cut_before=holdout_start)
     snapshot = _snapshot(cfg, bars, cash, "evaluate", cut_before=holdout_start)
-    trial_class = "phase2" if args.phase2 else "exploratory"
-    results, trial_no, run = evaluate_config(cfg, bars, context, snapshot, cash, trial_class)
+    results, trial_no, run = evaluate_config(cfg, bars, context, snapshot, cash)
     for res in results:
         t = res["summary"]["ticker"]
         folds = pd.DataFrame(res["folds"])
@@ -231,7 +227,10 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
                                                        "exposure", "hit", "percentile"))]  # fmt: skip
         print(_fmt(summary[cols], pct))
         print()
-    print("Sharpe is net of costs and in excess of cash. Per-fold numbers are diagnostics only.")
+    print(
+        "Headline Sharpe is net of costs and in excess of cash. "
+        "Per-fold diagnostics use zero cash yield."
+    )
     if "execution_prices" in summary:
         basis = ", ".join(
             f"{r['ticker']}={r['execution_prices']}" for r in summary.to_dict("records")
@@ -242,9 +241,16 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
             f"{int(summary['entries_skipped'].sum())} entries skipped, "
             f"{int(summary['exits_carried'].sum())} exits carried to the next open."
         )
-    if "random_draws" in summary:
-        print(f"Random portfolios: {int(first['random_draws'])} draws matched on exposure and "
-              f"turnover (seed {cfg.backtest.seed}); p = (1 + draws >= candidate) / (n + 1).")  # fmt: skip
+        unresolved = int((summary["terminal_shares"] > 0).sum())
+        if unresolved:
+            print(f"{unresolved} ticker(s) have positions still open at the final session.")
+    for row in summary.to_dict("records"):
+        if pd.notna(row.get("random_draws")):
+            print(
+                f"{row['ticker']} random portfolios: {int(row['random_draws'])}/"
+                f"{int(row['random_requested'])} finite matched draws "
+                f"(seed {cfg.backtest.seed})."
+            )
     if "cash_crosscheck_over_tol" in summary:
         print(f"Cash cross-check vs ^IRX: {int(first['cash_crosscheck_over_tol'])} sessions over "
               f"{cfg.backtest.cash_crosscheck_bps:g} bps (max {first['cash_crosscheck_max_bps']:.1f} bps).")  # fmt: skip
@@ -252,20 +258,12 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         "\nholdout (not scored):",
         "; ".join(f"{s['ticker']} {s['holdout_period']}" for s in summary.to_dict("records")),
     )
-    n_trials = int(summary["n_trials"].iloc[0])
     n_all = int(summary["n_trials_all"].iloc[0])
-    mode = str(summary["dsr_headline"].iloc[0]) if "dsr_headline" in summary else "all_trials"
-    if mode == "phase2_only":
-        dsr_note = (
-            f"Registered Phase 2 trial: headline DSR counts {n_trials} Phase 2 trial(s); "
-            f"dsr_all_trials counts all {n_all} logged trials."
-        )
-    else:
-        dsr_note = (
-            f"Exploratory run: headline DSR is dsr_all_trials, deflated by all {n_all} logged "
-            "trials including the retired exploratory ones; dsr_phase2_only is secondary "
-            f"({int(summary['n_trials_phase2'].iloc[0])} Phase 2 trial(s))."
-        )
+    dsr_note = (
+        f"Exploratory run: headline DSR is dsr_all_trials, deflated by all {n_all} logged "
+        "trials including the retired exploratory ones; dsr_phase2_only is secondary "
+        f"({int(summary['n_trials_phase2'].iloc[0])} Phase 2 trial(s))."
+    )
     print(f"\ntrial #{trial_no} logged to {trials_path()} (experiment {cfg.experiment_hash()}, "
           f"data snapshot {snapshot}). {dsr_note}")  # fmt: skip
     if run.active:
@@ -276,39 +274,27 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
 
 
 def cmd_holdout(args: argparse.Namespace) -> int:
-    from trader.evaluate import holdout_dataset, score_holdout
-
-    cfg = _config(args)
-    bars, context = _load(cfg, args)
-    end = pd.Timestamp(load_prereg().holdout_end) + pd.Timedelta(days=1)
-    bars = before_holdout(bars, end)
-    cash = _cash(cfg, args, bars, end=end)
-    bench = bars.get(cfg.benchmark) if cfg.benchmark else None
-    datasets = {t: holdout_dataset(t, bars, cfg, context) for t in cfg.tickers}
-    rec = score_holdout(
-        datasets,
-        cfg,
-        bench,
-        force=args.force,
-        data_snapshot=_snapshot(cfg, bars, cash, "holdout", cut_before=end),
-        cash=cash,
-    )
-    print(json.dumps(redact(rec), indent=2, default=str))
-    return 0
+    raise FrozenCandidateRequiredError("trader holdout")
 
 
 def cmd_train(args: argparse.Namespace) -> int:
-    from trader.evaluate import holdout_dataset, research_dataset, train_and_save
+    if args.include_holdout:
+        raise FrozenCandidateRequiredError("trader train --include-holdout")
+
+    from trader.evaluate import research_dataset, train_and_save
 
     cfg = _config(args)
-    bars, context = _load(cfg, args)
+    holdout_start = pd.Timestamp(load_prereg().holdout_start)
+    bars, context = _load(cfg, args, holdout_start)
     for t in cfg.tickers:
-        if args.include_holdout:
-            ds = holdout_dataset(t, bars, cfg, context)
-        else:
-            ds = research_dataset(t, bars, cfg, context)
-        snap = record_snapshot(ds.inputs, cfg.data.snapshot_dir, "train", extra={"ticker": t})
-        out = train_and_save(ds, cfg, include_holdout=args.include_holdout)
+        ds = research_dataset(t, bars, cfg, context)
+        snap = record_snapshot(
+            ds.inputs,
+            cfg.data.snapshot_dir,
+            "train",
+            extra={"ticker": t, "cut_before": holdout_start.date().isoformat()},
+        )
+        out = train_and_save(ds, cfg)
         print("saved", out, f"(inputs snapshot {snap})")
     return 0
 
@@ -337,16 +323,20 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument(
         "--phase2",
         action="store_true",
-        help="log this run as a Phase 2 panel trial (counts towards the headline DSR)",
+        help="requires the frozen Phase 2 candidate runner (unavailable)",
     )
     sp.set_defaults(func=cmd_evaluate)
-    sp = common(sub.add_parser("holdout", help="score the locked holdout ONCE per config"))
+    sp = common(sub.add_parser("holdout", help="score the locked holdout (unavailable)"))
     sp.add_argument("--model", help="override model.name")
-    sp.add_argument("--force", action="store_true", help="re-score an already-scored holdout")
+    sp.add_argument("--force", action="store_true", help="does not bypass the disabled runner")
     sp.set_defaults(func=cmd_holdout)
     sp = common(sub.add_parser("train", help="fit on the development period and save model + card"))
     sp.add_argument("--model", help="override model.name")
-    sp.add_argument("--include-holdout", action="store_true", help="only after holdout is scored")
+    sp.add_argument(
+        "--include-holdout",
+        action="store_true",
+        help="requires the frozen Phase 2 candidate runner (unavailable)",
+    )
     sp.set_defaults(func=cmd_train)
     return p
 
@@ -354,7 +344,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except FrozenCandidateRequiredError as exc:
+        print(exc, file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

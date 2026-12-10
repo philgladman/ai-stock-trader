@@ -1,4 +1,4 @@
-"""Walk-forward evaluation, locked-holdout scoring and model training."""
+"""Walk-forward research evaluation and development-period model training."""
 
 from __future__ import annotations
 
@@ -37,18 +37,17 @@ from trader.config import Config
 from trader.cv import (
     dev_end_by_date,
     holdout_bounds,
-    holdout_bounds_by_date,
     purged_train_indices,
     walk_forward_plan,
 )
+from trader.data.calendar import before_date, before_date_mask, local_session_dates
 from trader.data.rates import CashRate, annualised, zero_cash
 from trader.data.store import bars_hash
 from trader.dataset import Dataset, make_dataset
-from trader.holdout_guard import claim_holdout, record_result
-from trader.holdout_guard import scored as holdout_scored
+from trader.holdout_guard import FrozenCandidateRequiredError
 from trader.labels import BUY, HOLD
 from trader.models import make_model
-from trader.prereg import code_hash, load_prereg, run_manifest
+from trader.prereg import code_hash, load_prereg
 from trader.redact import redact
 from trader.tracking import RunLogger, tracked_run
 from trader.trials import (
@@ -65,7 +64,7 @@ log = logging.getLogger(__name__)
 
 @dataclass
 class WindowResult:
-    """One fold (or the holdout window) simulated on its own: diagnostics only."""
+    """One fold simulated on its own: diagnostics only."""
 
     metrics: dict[str, Any]
     strategy: BacktestResult
@@ -88,7 +87,7 @@ def _fit_predict(
     return model, pred
 
 
-def score_window(
+def _score_window(
     ds: Dataset,
     train: np.ndarray,
     test: np.ndarray,
@@ -125,11 +124,10 @@ def score_window(
     m.update({f"bh_{k}": bh_perf[k] for k in ("total_return", "sharpe", "max_drawdown")})
     m["excess_vs_bh"] = perf["total_return"] - bh_perf["total_return"]
 
-    if benchmark_bars is not None:
-        bb = benchmark_bars.reindex(bars.index).dropna(subset=["open", "close"])
-        if len(bb) > 1:
-            m["bench_total_return"] = buy_and_hold(bb, costs, bt.initial_cash).total_return
-            m["excess_vs_bench"] = perf["total_return"] - m["bench_total_return"]
+    bb = _benchmark_window(benchmark_bars, bars.index)
+    if bb is not None:
+        m["bench_total_return"] = buy_and_hold(bb, costs, bt.initial_cash).total_return
+        m["excess_vs_bench"] = perf["total_return"] - m["bench_total_return"]
 
     m["buy_rate"] = float((pred == BUY).mean())
 
@@ -149,6 +147,17 @@ def _sharpe(res: LedgerResult) -> float:
     return sharpe_of_returns(res.excess_returns)
 
 
+def _benchmark_window(benchmark_bars: pd.DataFrame | None, index: pd.Index) -> pd.DataFrame | None:
+    if benchmark_bars is None or len(index) < 2:
+        return None
+    aligned = benchmark_bars.reindex(index)
+    tradable = tradable_mask(aligned)
+    if not tradable[0] or not tradable[-1]:
+        log.warning("benchmark unavailable: missing a bar at the evaluation boundary")
+        return None
+    return aligned
+
+
 def continuous_report(
     bars: pd.DataFrame,
     signals: pd.Series,
@@ -165,6 +174,7 @@ def continuous_report(
     bt = cfg.backtest
     costs = _costs(cfg)
     n = len(bars)
+    _require_cash(cfg, cash)
     rf = _cash_for(cash, bars.index)
     trad = tradable_mask(bars)
     events: list[dict] = []
@@ -173,7 +183,7 @@ def continuous_report(
     )
     kw: dict[str, Any] = {"initial_cash": bt.initial_cash}
     strat = run_ledger(bars, plan, costs, rf, position_fraction=bt.position_fraction, **kw)
-    strat.events = events
+    strat.events = sorted(events + strat.events, key=lambda event: event["date"])
     bh = run_ledger(bars, buy_and_hold_plan(n, trad), costs, rf, **kw)
     cash_only = run_ledger(bars, [], costs, rf, **kw)
 
@@ -194,6 +204,9 @@ def continuous_report(
         "missing_session_policy": "skip entry / carry exit to next open",
         "entries_skipped": sum(e["event"] == "entry_skipped" for e in events),
         "exits_carried": sum(e["event"] == "exit_carried" for e in events),
+        "terminal_shares": strat.terminal_shares,
+        "entries_filled": strat.entries_filled,
+        "exits_filled": strat.exits_filled,
         "execution_prices": strat.basis,
         "dividends_received": strat.dividends_received,
         **_block("oos_strat", strat),
@@ -213,21 +226,26 @@ def continuous_report(
             else float("nan")
         ),
     }
-    if benchmark_bars is not None:
-        bb = benchmark_bars.reindex(bars.index)
-        if bb[["open", "close"]].isna().any().any():
-            log.warning("benchmark has %d missing sessions; dropped", int(bb["close"].isna().sum()))
-            bb = bb.dropna(subset=["open", "close"])
-        if len(bb) > 1:
-            spy = run_ledger(bb, buy_and_hold_plan(len(bb)), costs, _cash_for(cash, bb.index), **kw)
-            m.update(
-                {
-                    "oos_bench_total_return": spy.total_return,
-                    "oos_bench_cagr": cagr(spy.equity),
-                    "oos_bench_sharpe": _sharpe(spy),
-                    "excess_vs_bench": strat.total_return - spy.total_return,
-                }
-            )
+    bb = _benchmark_window(benchmark_bars, bars.index)
+    m["benchmark_available"] = bb is not None
+    if bb is not None:
+        spy = run_ledger(bb, buy_and_hold_plan(n, tradable_mask(bb)), costs, rf, **kw)
+        m.update(
+            {
+                "oos_bench_total_return": spy.total_return,
+                "oos_bench_cagr": cagr(spy.equity),
+                "oos_bench_sharpe": _sharpe(spy),
+                "excess_vs_bench": strat.total_return - spy.total_return,
+            }
+        )
+    elif benchmark_bars is not None:
+        for metric in (
+            "oos_bench_total_return",
+            "oos_bench_cagr",
+            "oos_bench_sharpe",
+            "excess_vs_bench",
+        ):
+            m[metric] = float("nan")
     if bt.n_random > 0 and plan:
         rp = random_portfolio_test(
             bars,
@@ -248,6 +266,7 @@ def continuous_report(
                 "random_mean_return": rp["mean_total_return"],
                 "excess_vs_random": strat.total_return - rp["mean_total_return"],
                 "random_draws": int(rp["n_draws"]),
+                "random_requested": bt.n_random,
             }
         )
     if cash is not None:
@@ -266,6 +285,18 @@ def walk_forward(
 ) -> dict:
     """Purged walk-forward. Folds pick the model for each date; results come from
     one continuous ledger over the whole out-of-sample period."""
+    pre = load_prereg()
+    cut = pd.Timestamp(pre.holdout_start)
+    dates = _require_research_dataset(ds, cut, "walk-forward beyond the pinned development period")
+    dev_end, holdout_start = _dataset_bounds(ds, cfg)
+    pinned_dev_end = dev_end_by_date(dates, pd.Timestamp(pre.dev_oos_end))
+    bounds = (min(dev_end, pinned_dev_end), holdout_start)
+    if benchmark_bars is not None:
+        benchmark_bars = before_date(benchmark_bars, cut)
+    if cash is not None:
+        covered = before_date(cash.returns, cut)
+        if len(covered) != len(cash.returns):
+            cash = CashRate(covered, cash.source)
     plan = walk_forward_plan(
         len(ds.X),
         ds.label_end,
@@ -274,9 +305,9 @@ def walk_forward(
         cfg.cv.min_train_fraction,
         cfg.embargo,
         cfg.cv.holdout_bars,
-        bounds=ds.bounds,
+        bounds=bounds,
     )
-    windows = [score_window(ds, f.train, f.test, cfg, benchmark_bars) for f in plan.folds]
+    windows = [_score_window(ds, f.train, f.test, cfg, benchmark_bars) for f in plan.folds]
     folds = [{"fold": i + 1, **w.metrics} for i, w in enumerate(windows)]
     df = pd.DataFrame(folds)
     test_idx = np.concatenate([f.test for f in plan.folds])
@@ -328,6 +359,34 @@ def research_dataset(
     return ds
 
 
+def _require_research_dataset(ds: Dataset, cut: pd.Timestamp, operation: str) -> pd.DatetimeIndex:
+    for index in (ds.X.index, ds.y.index, ds.bars.index, *(f.index for f in ds.inputs.values())):
+        if not before_date_mask(index, cut).all():
+            raise FrozenCandidateRequiredError(operation)
+    if not ds.X.index.equals(ds.y.index) or not ds.X.index.equals(ds.bars.index):
+        raise ValueError("research features, labels and bars must share the same index")
+    dates = local_session_dates(ds.X.index)
+    if not dates.is_unique or not dates.is_monotonic_increasing:
+        raise ValueError("research dates must be unique and chronological")
+    if ds.label_end.shape != (len(dates),) or not np.issubdtype(ds.label_end.dtype, np.integer):
+        raise ValueError("research label endpoints must be integer positions on the date index")
+    decisions = np.flatnonzero(ds.has_label)
+    endpoints = ds.label_end[decisions]
+    if (endpoints <= decisions).any() or (endpoints >= len(dates)).any():
+        raise FrozenCandidateRequiredError(operation)
+    return dates
+
+
+def _dataset_bounds(ds: Dataset, cfg: Config) -> tuple[int, int]:
+    bounds = ds.bounds
+    if bounds is None:
+        bounds = holdout_bounds(len(ds.X), cfg.cv.holdout_bars, cfg.embargo)
+    dev_end, holdout_start = bounds
+    if not 0 <= dev_end <= holdout_start <= len(ds.X):
+        raise ValueError("invalid research dataset bounds")
+    return bounds
+
+
 def _git_sha() -> str | None:
     try:
         return subprocess.check_output(
@@ -355,7 +414,7 @@ def apply_deflated_sharpe(cfg: Config, results: list[dict], trial_class: str = E
     * ``dsr_all_trials``: N = every logged trial, retired exploratory ones included.
 
     The headline ``dsr``/``n_trials``/``sr0_annual`` is the Phase 2-only DSR only for a
-    registered Phase 2 trial (``trial_class == "phase2"``, ``trader evaluate --phase2``).
+    registered Phase 2 trial (``trial_class == "phase2"``).
     Every other run is exploratory and gets the all-trials-deflated DSR as its headline,
     so an undeflated N = 1 DSR is never the headline of an exploratory run.
     Returns the headline N.
@@ -408,8 +467,12 @@ def evaluate_config(
     cash: CashRate | None = None,
     trial_class: str = EXPLORATORY,
 ) -> tuple[list[dict], int, RunLogger]:
-    """Walk-forward every ticker on data before the pinned holdout, add DSR, log."""
+    """Walk-forward exploratory evaluation on data before the pinned holdout."""
+    if trial_class != EXPLORATORY:
+        raise FrozenCandidateRequiredError("non-exploratory evaluate_config")
     _require_cash(cfg, cash)
+    cut = pd.Timestamp(load_prereg().holdout_start)
+    bars = {ticker: before_date(frame, cut) for ticker, frame in bars.items()}
     bench = bars.get(cfg.benchmark) if cfg.benchmark else None
     with tracked_run(cfg, "evaluate", git_sha=_git_sha(), data_snapshot=data_snapshot) as run:
         results = []
@@ -433,15 +496,8 @@ def evaluate_config(
 def holdout_dataset(
     ticker: str, bars: dict[str, pd.DataFrame], cfg: Config, context: dict[str, str]
 ) -> Dataset:
-    """The one-time scoring path: data up to and including the pinned holdout end."""
-    pre = load_prereg()
-    end = pd.Timestamp(pre.holdout_end) + pd.Timedelta(days=1)
-    ds = make_dataset(ticker, bars, cfg, context, data_end=end)
-    dev_end, hs = holdout_bounds_by_date(
-        pd.DatetimeIndex(ds.X.index), pd.Timestamp(pre.holdout_start), cfg.embargo
-    )
-    ds.bounds = (dev_end, hs)
-    return ds
+    """Reject legacy holdout dataset construction outside the frozen runner."""
+    raise FrozenCandidateRequiredError("holdout_dataset")
 
 
 def score_holdout(
@@ -452,56 +508,8 @@ def score_holdout(
     data_snapshot: str | None = None,
     cash: CashRate | None = None,
 ) -> dict:
-    """Score the pinned holdout ONCE, for all tickers in one claim.
-
-    Takes the ledger lock, refuses if the pinned holdout was already claimed or
-    scored, writes a claim record, then scores. ``datasets`` must come from
-    :func:`holdout_dataset`.
-    """
-    _require_cash(cfg, cash)
-    pre = load_prereg()
-    manifest = run_manifest()
-    with claim_holdout(cfg.experiment_hash(), manifest, force=force) as claim:
-        per_ticker: dict[str, Any] = {}
-        with tracked_run(
-            cfg,
-            "holdout",
-            git_sha=manifest["git_sha"],
-            data_snapshot=data_snapshot,
-            holdout_start=pre.holdout_start.isoformat(),
-            prior_scores=claim["prior_scorings"],
-            forced=claim["forced"],
-        ) as run:
-            for ticker, ds in datasets.items():
-                assert ds.bounds is not None
-                dev_end, holdout_start = ds.bounds
-                n = len(ds.X)
-                end = int(ds.X.index.searchsorted(pd.Timestamp(pre.holdout_end), side="right"))
-                train = purged_train_indices(
-                    dev_end, holdout_start, ds.label_end, cfg.embargo, ds.has_label
-                )
-                test = np.arange(holdout_start, min(end, n))
-                if len(test) == 0:
-                    raise ValueError(f"{ticker}: no rows inside the pinned holdout")
-                w = score_window(ds, train, test, cfg, benchmark_bars)
-                ledger, _ = continuous_report(
-                    ds.bars.iloc[test], w.predictions, cfg, benchmark_bars, cash
-                )
-                per_ticker[ticker] = {"ledger": ledger, "window_diagnostics": w.metrics}
-                run.summary(f"{ticker}/holdout", ledger)
-            record = {
-                "time": datetime.now(UTC).isoformat(),
-                "experiment": cfg.experiment_hash(),
-                "manifest": manifest,
-                "data_snapshot": data_snapshot,
-                "mlflow_run_id": run.run_id,
-                "prior_scorings": claim["prior_scorings"],
-                "forced": claim["forced"],
-                "tickers": per_ticker,
-            }
-            run.json(record, "holdout.json")
-        record_result(record)
-    return record
+    """Reject legacy single-ticker holdout scoring outside the frozen runner."""
+    raise FrozenCandidateRequiredError("score_holdout")
 
 
 def model_id(ds: Dataset, cfg: Config, code: str | None = None) -> str:
@@ -520,31 +528,28 @@ def model_id(ds: Dataset, cfg: Config, code: str | None = None) -> str:
 
 
 def train_and_save(ds: Dataset, cfg: Config, include_holdout: bool = False) -> Path:
-    """Fit on purged development rows (or all labelled rows) and save model + card.
+    """Fit on purged development rows and save model + card.
 
     The model is saved under ``models/<ticker>/<model_id>`` where the id covers
     the config, the code and the content of every input series (context included),
     so a refit on refreshed data never overwrites an older model.
 
-    ``include_holdout`` is refused unless the pinned holdout has been scored
-    (audit M7). Research callers pass a dataset from :func:`research_dataset`,
-    which contains nothing dated on or after the pinned holdout start.
+    Research callers pass a dataset from :func:`research_dataset`, which excludes
+    data from the pinned holdout. Training with the holdout requires the frozen
+    candidate runner.
     """
-    if include_holdout and not holdout_scored():
-        raise RuntimeError(
-            "--include-holdout needs the pinned holdout to have been scored once "
-            "with `trader holdout` first"
-        )
-    if ds.bounds is not None:
-        dev_end, holdout_start = ds.bounds
-    else:
-        dev_end, holdout_start = holdout_bounds(len(ds.X), cfg.cv.holdout_bars, cfg.embargo)
     if include_holdout:
-        train = np.flatnonzero(ds.has_label)
-    else:
-        train = purged_train_indices(
-            dev_end, holdout_start, ds.label_end, cfg.embargo, ds.has_label
-        )
+        raise FrozenCandidateRequiredError("train_and_save(include_holdout=True)")
+    pre = load_prereg()
+    cut = pd.Timestamp(pre.holdout_start)
+    operation = "training beyond the pinned development period"
+    dates = _require_research_dataset(ds, cut, operation)
+    dev_end, holdout_start = _dataset_bounds(ds, cfg)
+    train = purged_train_indices(dev_end, holdout_start, ds.label_end, cfg.embargo, ds.has_label)
+    if len(train) == 0:
+        raise ValueError("no labeled development rows are available for training")
+    if (dates[train] > pd.Timestamp(pre.dev_oos_end)).any():
+        raise FrozenCandidateRequiredError(operation)
     model = make_model(cfg.model.name, cfg.model.params, cfg.model.random_state)
     model.fit(ds.X.iloc[train], ds.y.iloc[train].astype(int))
     code = code_hash()
@@ -565,7 +570,7 @@ def train_and_save(ds: Dataset, cfg: Config, include_holdout: bool = False) -> P
         "labels": cfg.labels.model_dump(),
         "model": cfg.model.model_dump(),
         "train_period": [str(ds.X.index[train[0]].date()), str(ds.X.index[train[-1]].date())],
-        "includes_holdout": include_holdout,
+        "includes_holdout": False,
         "bars_hash": bars_hash(ds.bars),
         "approved": False,
     }

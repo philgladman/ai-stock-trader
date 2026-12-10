@@ -7,7 +7,8 @@ import json
 import pytest
 
 from trader.config import Config
-from trader.evaluate import evaluate_config, holdout_dataset, score_holdout, trials_path
+from trader.evaluate import evaluate_config, score_holdout, trials_path
+from trader.holdout_guard import FrozenCandidateRequiredError
 
 COLUMNS = ["ret_5d", "rsi_14", "spy_20d_pct_change", "vix_zscore"]
 CONTEXT = {"spy": "SPY", "vix": "^VIX"}
@@ -77,19 +78,10 @@ def test_trial_count_counts_distinct_configs(universe, cfg, cash):
     assert 0 <= res3[0]["summary"]["dsr"] <= 1
 
 
-def test_holdout_is_guarded_and_tracked(universe, cfg, cash, pinned_in_sample):
-    ds = holdout_dataset("AAA", universe, cfg, CONTEXT)
-    rec = score_holdout({"AAA": ds}, cfg, data_snapshot="snap", cash=cash)
-    with pytest.raises(RuntimeError, match="already claimed or scored"):
-        score_holdout({"AAA": ds}, cfg, cash=cash)
-    runs = [r for r in _runs(cfg) if r.data.tags["kind"] == "holdout"]
-    assert len(runs) == 1  # the refused attempt left no run
-    assert runs[0].info.run_id == rec["mlflow_run_id"]
-    assert runs[0].data.tags["holdout_start"] == "2018-02-01"
-    forced = score_holdout({"AAA": ds}, cfg, force=True, cash=cash)
-    assert forced["prior_scorings"] == 1
-    tags = {r.info.run_id: r.data.tags for r in _runs(cfg)}
-    assert tags[forced["mlflow_run_id"]]["forced"] == "True"
+def test_refused_holdout_does_not_open_a_tracking_run(cfg, cash, tmp_path):
+    with pytest.raises(FrozenCandidateRequiredError, match="frozen Phase 2 candidate runner"):
+        score_holdout({}, cfg, data_snapshot="snap", force=True, cash=cash)
+    assert not (tmp_path / "mlruns.db").exists()
 
 
 def test_tracking_disabled_writes_nothing(universe, cfg, cash, tmp_path):

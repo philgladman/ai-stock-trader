@@ -8,7 +8,8 @@ import pytest
 
 from trader.config import Config
 from trader.dataset import make_dataset
-from trader.evaluate import holdout_dataset, score_holdout, train_and_save, walk_forward
+from trader.evaluate import evaluate_config, score_holdout, train_and_save, walk_forward
+from trader.holdout_guard import FrozenCandidateRequiredError
 
 COLUMNS = [
     "ret_5d",
@@ -50,21 +51,16 @@ def test_walk_forward_end_to_end(universe, cfg, cash):
     assert "locked" in s["holdout_period"]
 
 
-def test_holdout_scores_once_then_refuses(universe, cfg, cash, pinned_in_sample):
-    ds = holdout_dataset("AAA", universe, cfg, CONTEXT)
-    rec = score_holdout({"AAA": ds}, cfg, cash=cash)
-    m = rec["tickers"]["AAA"]
-    assert m["ledger"]["oos_sessions"] > 0
-    assert m["window_diagnostics"]["gap_bars"] >= cfg.embargo
-    with pytest.raises(RuntimeError, match="already claimed or scored"):
-        score_holdout({"AAA": ds}, cfg, cash=cash)
-    assert score_holdout({"AAA": ds}, cfg, force=True, cash=cash)["prior_scorings"] == 1
+@pytest.mark.parametrize("force", [False, True])
+def test_holdout_library_scoring_is_refused_without_a_claim(cfg, force, tmp_path):
+    with pytest.raises(FrozenCandidateRequiredError, match="frozen Phase 2 candidate runner"):
+        score_holdout({}, cfg, force=force)
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_dtb3_config_requires_a_cash_series(universe, cfg):
-    ds = make_dataset("AAA", universe, cfg, CONTEXT)
     with pytest.raises(ValueError, match="cash"):
-        score_holdout({"AAA": ds}, cfg)
+        evaluate_config(cfg, universe, CONTEXT)
 
 
 def test_train_writes_model_card(universe, cfg):

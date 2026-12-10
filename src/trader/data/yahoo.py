@@ -13,7 +13,8 @@ from datetime import date
 
 import pandas as pd
 
-from trader.data.prices import from_yahoo
+from trader.data.calendar import before_date
+from trader.data.prices import corporate_actions, from_yahoo
 
 
 def download_bars(
@@ -30,10 +31,10 @@ def download_bars(
     }
     if start is not None:
         kwargs["start"] = start.isoformat()
-        if end is not None:
-            kwargs["end"] = end.isoformat()
     else:
         kwargs["period"] = period
+    if end is not None:
+        kwargs["end"] = end.isoformat()
     raw = yf.download(tickers, group_by="ticker", **kwargs)
     out: dict[str, pd.DataFrame] = {}
     for t in tickers:
@@ -43,7 +44,12 @@ def download_bars(
             df = raw[t]
         else:
             df = raw
-        df = df.rename(columns=str.lower).dropna(how="all", subset=["open", "close"])
+        if end is not None:
+            df = before_date(df, end)
+        df = df.rename(columns=str.lower)
+        usable = df[["open", "close"]].notna().any(axis=1)
+        actions = corporate_actions(df, "dividends", "stock splits")
+        df = df.loc[usable | actions]
         if df.empty or "adj close" not in df.columns:
             out[t] = df
             continue

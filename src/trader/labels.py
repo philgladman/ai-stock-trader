@@ -23,6 +23,7 @@ import numpy as np
 import pandas as pd
 
 from trader.config import LabelConfig
+from trader.data.prices import tradable_mask
 
 BUY, HOLD, SELL = 1, 0, -1
 
@@ -38,10 +39,9 @@ def next_tradable(tradable: np.ndarray) -> np.ndarray:
 
 def _tradable(bars_or_open: pd.DataFrame | pd.Series) -> np.ndarray:
     if isinstance(bars_or_open, pd.DataFrame):
-        if "tradable" in bars_or_open.columns:
-            return bars_or_open["tradable"].to_numpy(dtype=bool)
-        return bars_or_open[["open", "close"]].notna().all(axis=1).to_numpy()
-    return bars_or_open.notna().to_numpy()
+        return tradable_mask(bars_or_open)
+    opens = bars_or_open.to_numpy(dtype=float)
+    return np.isfinite(opens) & (opens > 0)
 
 
 def _entry_exit(tradable: np.ndarray, horizon: int) -> tuple[np.ndarray, np.ndarray]:

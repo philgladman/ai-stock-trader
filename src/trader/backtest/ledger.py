@@ -9,15 +9,16 @@ cash and liquidated at its last close) drops the returns between folds.
 
 A *plan* is the list of round trips: ``(entry, exit)`` session positions where
 the order fills at the **open** of that session (decided at the previous
-close). ``exit`` is ``None`` for a position still open at the end, which is
-sold at the last close, net of costs.
+close). ``exit`` is ``None`` for a position that reaches the end of the
+window. It is sold at the final close only if that session has a tradable bar.
 
 Rows are exchange sessions. A session without a bar (``tradable`` False) never
 fills an order; the pre-registered missing-session policy applies
 (``missing_sessions`` in phase2.yaml): an entry due on such a session is
 skipped (a single ticker has no next-ranked name to take its place) and an exit
 is carried to the next session with a bar. Every such event is logged and
-returned. Positions are marked at the last available close meanwhile.
+returned. Positions are marked at the last available close meanwhile,
+adjusted for known splits and dividends on sessions with no bar.
 
 Execution uses **raw** traded prices when the bars carry them (``raw_open``,
 ``raw_close``, ``dividend``, ``split`` from ``trader.data.yahoo``): shares are
@@ -41,6 +42,9 @@ import numpy as np
 import pandas as pd
 
 from trader.backtest.costs import Costs
+from trader.data.prices import RAW_EXEC_COLUMNS as RAW_EXEC_COLUMNS
+from trader.data.prices import has_raw
+from trader.data.prices import tradable_mask as tradable_mask
 
 log = logging.getLogger(__name__)
 
@@ -57,6 +61,9 @@ class LedgerResult:
     basis: str = "adjusted"  # execution prices: "raw" (with dividends/splits) or "adjusted"
     dividends_received: float = 0.0
     events: list[dict] = field(default_factory=list)  # missing-session events, if recorded
+    entries_filled: int = 0
+    exits_filled: int = 0
+    terminal_shares: float = 0.0
 
     @property
     def total_return(self) -> float:
@@ -72,43 +79,31 @@ class LedgerResult:
         return self.returns - self.cash_returns.iloc[1:]
 
 
-RAW_EXEC_COLUMNS = ("raw_open", "raw_close", "dividend", "split")
-
-
 @dataclass(frozen=True)
 class ExecutionPrices:
     opens: list[float]
-    closes: list[float]  # last available close on sessions without a bar (marking only)
+    closes: list[float]
     dividends: list[float]
     splits: list[float]
     tradable: list[bool]
     basis: str  # "raw" or "adjusted"
 
 
-def tradable_mask(bars: pd.DataFrame) -> np.ndarray:
-    """Sessions with a bar: the ``tradable`` column, else non-missing open and close."""
-    if "tradable" in bars.columns:
-        return bars["tradable"].to_numpy(dtype=bool)
-    return bars[["open", "close"]].notna().all(axis=1).to_numpy()
-
-
 def execution_prices(bars: pd.DataFrame) -> ExecutionPrices:
     """Prices orders fill at: raw (with dividends and splits) when available."""
     trad = tradable_mask(bars)
-    raw = all(c in bars.columns for c in RAW_EXEC_COLUMNS) and bool(
-        bars.loc[trad, ["raw_open", "raw_close"]].notna().all().all()
-    )
+    raw = has_raw(bars)
     if raw:
         o, c = bars["raw_open"], bars["raw_close"]
-        div = bars["dividend"].fillna(0.0)
-        spl = bars["split"].where(bars["split"] > 0, 1.0).fillna(1.0)
+        div = bars["dividend"].where(np.isfinite(bars["dividend"]) & (bars["dividend"] > 0), 0.0)
+        spl = bars["split"].where(np.isfinite(bars["split"]) & (bars["split"] > 0), 1.0)
     else:
         o, c = bars["open"], bars["close"]
         div = pd.Series(0.0, index=bars.index)
         spl = pd.Series(1.0, index=bars.index)
     return ExecutionPrices(
         opens=o.to_numpy(dtype=float).tolist(),
-        closes=c.ffill().to_numpy(dtype=float).tolist(),
+        closes=c.to_numpy(dtype=float).tolist(),
         dividends=div.to_numpy(dtype=float).tolist(),
         splits=spl.to_numpy(dtype=float).tolist(),
         tradable=trad.tolist(),
@@ -153,7 +148,7 @@ def plan_from_signals(
         if entry is not None:
             held_at_next_open = i + 1 - entry
             if (exit_rule in ("time", "time_or_signal") and held_at_next_open >= horizon) or (
-                exit_rule in ("signal", "time_or_signal") and sig[i] == -1
+                exit_rule in ("signal", "time_or_signal") and trad[i] and sig[i] == -1
             ):
                 exit_due = True
             if exit_due:
@@ -219,9 +214,16 @@ def run_ledger(
     if cash_returns is None:
         rf = [0.0] * n
     else:
-        rf = np.nan_to_num(np.asarray(cash_returns, dtype=float), nan=0.0).tolist()
-        if len(rf) != n:
+        if isinstance(cash_returns, pd.Series) and not cash_returns.index.equals(bars.index):
+            raise ValueError("cash_returns and bars must share the same index")
+        values = np.asarray(cash_returns, dtype=float)
+        if len(values) != n:
             raise ValueError("cash_returns must have one value per bar")
+        if not np.isfinite(values[1:]).all():
+            raise ValueError("cash_returns must cover every accrued session")
+        rf = values.tolist()
+        if rf and not np.isfinite(rf[0]):
+            rf[0] = 0.0
     entries: dict[int, int] = {}
     exits: dict[int, int] = {}
     last = -1
@@ -245,7 +247,10 @@ def run_ledger(
     equity = [0.0] * n
     exposed = [False] * n
     trades: list[dict] = []
+    events: list[dict] = []
     index = bars.index
+    entries_filled = 0
+    mark = float("nan")
 
     def _sell(i: int, raw: float, reason: str) -> None:
         nonlocal cash, shares, notional
@@ -267,6 +272,15 @@ def run_ledger(
     for i in range(n):
         if i:
             cash *= 1.0 + rf[i]
+        if trad[i]:
+            mark = closes[i]
+        else:
+            # Convert the previous close to the current share basis. Carry
+            # known dividends in cash, removing them from the stale mark.
+            mark = mark / splits[i] - divs[i]
+            if shares > 0 and (not np.isfinite(mark) or mark <= 0):
+                mark = float("nan")
+                _event(events, index, i, "mark_unavailable", "no valid adjusted last close")
         if shares > 0:  # corporate actions for a position held at the previous close
             if splits[i] != 1.0:
                 shares *= splits[i]
@@ -287,11 +301,15 @@ def run_ledger(
             cash -= cost
             notional += qty * fill
             shares, entry_i, entry_cost, trade_income = qty, i, cost, 0.0
-        equity[i] = cash + (shares * closes[i] if shares else 0.0)
+            entries_filled += int(qty > 0)
+        equity[i] = cash + (shares * mark if shares else 0.0)
         exposed[i] = shares > 0
     if shares > 0:
-        _sell(n - 1, closes[-1], "end_of_window")
-        equity[-1] = cash
+        if trad[-1]:
+            _sell(n - 1, closes[-1], "end_of_window")
+            equity[-1] = cash
+        else:
+            _event(events, index, n - 1, "terminal_unresolved", "no bar; position remains open")
 
     return LedgerResult(
         equity=pd.Series(equity, index=index, name="equity"),
@@ -301,6 +319,10 @@ def run_ledger(
         traded_notional=notional,
         basis=px.basis,
         dividends_received=dividends_received,
+        events=events,
+        entries_filled=entries_filled,
+        exits_filled=len(trades),
+        terminal_shares=shares,
     )
 
 
@@ -325,30 +347,32 @@ def _lengths(plan: list[Trade], n: int) -> list[int]:
 
 
 def random_plan(plan: list[Trade], n: int, rng: np.random.Generator) -> list[Trade]:
-    """Same round trips (count and holding lengths), placed at random.
-
-    Exposure (sessions held) and turnover (number of buys and sells, each of the
-    same size relative to equity) match the candidate exactly; only timing is
-    random. Holding lengths are shuffled and the free sessions are spread over
-    the gaps uniformly (stars and bars), keeping one session between a sell and
-    the next buy as the real decision rules require.
-    """
+    """Place the same realized holding lengths and terminal exit type at random."""
     if not plan:
         return []
-    lengths = rng.permutation(_lengths(plan, n))
+    lengths = _lengths(plan, n)
+    terminal = plan[-1][1] is None
+    if terminal:
+        lengths = [*rng.permutation(lengths[:-1]).tolist(), lengths[-1]]
+    else:
+        lengths = rng.permutation(lengths).tolist()
     k = len(lengths)
-    free = (n - 1) - int(lengths.sum()) - (k - 1)
+    end = n if terminal else n - 1
+    free = end - 1 - sum(lengths) - (k - 1)
     if free < 0:
         raise ValueError("candidate plan does not fit the window")
-    cuts = np.sort(rng.choice(free + k, size=k, replace=False))
-    gaps = cuts - np.arange(k)  # k non-decreasing values in [0, free]
-    extra = np.diff(np.concatenate([[0], gaps]))  # extra slack before each trade
+    # Closed plans can leave unused time after the last exit. Terminal plans
+    # allocate all slack before their final exit so it stays at the boundary.
+    n_cuts = k - int(terminal)
+    slots = free + n_cuts
+    cuts = np.sort(rng.choice(slots, size=n_cuts, replace=False))
+    gaps = np.diff(np.concatenate([[-1], cuts, [slots]])) - 1
     out: list[Trade] = []
     pos = 1
     for j in range(k):
-        e = pos + int(extra[j])
-        x = e + int(lengths[j])
-        out.append((e, x if x <= n - 1 else None))
+        e = pos + int(gaps[j])
+        x = e + lengths[j]
+        out.append((e, x if x < n else None))
         pos = x + 1
     return out
 
@@ -366,31 +390,44 @@ def random_portfolio_test(
 ) -> dict[str, float]:
     """Rank the candidate's ``statistic`` among ``n_draws`` matched random plans.
 
-    p = (1 + draws at or above the candidate) / (n_draws + 1); percentile is the
-    share of draws strictly below the candidate.
+    Draws must be feasible with the same realized holding lengths and fill
+    counts. Report p and percentile only if the requested finite draws exist.
     """
     n = len(bars)
     trad = tradable_mask(bars)
-    cand = statistic(run_ledger(bars, plan, costs, cash_returns, initial_cash, position_fraction))
+    candidate = run_ledger(bars, plan, costs, cash_returns, initial_cash, position_fraction)
+    cand = statistic(candidate)
     rng = np.random.default_rng(seed)
-    draws = np.empty(n_draws)
-    rets = np.empty(n_draws)
-    for d in range(n_draws):
+    draws: list[float] = []
+    rets: list[float] = []
+    for _ in range(20 * n_draws):
+        if len(draws) == n_draws:
+            break
         rp = random_plan(plan, n, rng)
-        if not trad.all():  # same missing-session policy as the candidate
-            rp = apply_session_policy(rp, trad)
+        if any(not trad[e - 1] or not trad[e] or (x is not None and not trad[x]) for e, x in rp):
+            continue
         res = run_ledger(bars, rp, costs, cash_returns, initial_cash, position_fraction)
-        draws[d] = statistic(res)
-        rets[d] = res.total_return
-    valid = draws[np.isfinite(draws)]
-    at_or_above = int((valid >= cand).sum())
+        if (
+            res.entries_filled != candidate.entries_filled
+            or res.exits_filled != candidate.exits_filled
+            or (res.terminal_shares > 0) != (candidate.terminal_shares > 0)
+        ):
+            continue
+        value = statistic(res)
+        if np.isfinite(value):
+            draws.append(value)
+            rets.append(res.total_return)
+    valid = np.asarray(draws)
+    complete = n_draws > 0 and len(valid) == n_draws and np.isfinite(cand)
     return {
         "statistic": cand,
-        "p_value": (1 + at_or_above) / (len(valid) + 1),
-        "percentile": float((valid < cand).mean()) if len(valid) else float("nan"),
+        "p_value": (1 + int((valid >= cand).sum())) / (len(valid) + 1)
+        if complete
+        else float("nan"),
+        "percentile": float((valid < cand).mean()) if complete else float("nan"),
         "median": float(np.median(valid)) if len(valid) else float("nan"),
         "q05": float(np.quantile(valid, 0.05)) if len(valid) else float("nan"),
         "q95": float(np.quantile(valid, 0.95)) if len(valid) else float("nan"),
-        "mean_total_return": float(rets.mean()) if n_draws else float("nan"),
+        "mean_total_return": float(np.mean(rets)) if rets else float("nan"),
         "n_draws": float(len(valid)),
     }

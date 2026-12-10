@@ -8,10 +8,13 @@ The master calendar is the exchange's real session schedule from
 from __future__ import annotations
 
 import logging
+from datetime import date
 from functools import lru_cache
 
 import numpy as np
 import pandas as pd
+
+from trader.data.prices import tradable_mask
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +34,27 @@ def sessions(start: pd.Timestamp, end: pd.Timestamp, code: str = "XNYS") -> pd.D
     out = cal.sessions_in_range(start, end)
     idx = pd.DatetimeIndex(out).tz_localize(None) if out.tz is not None else pd.DatetimeIndex(out)
     return idx.rename("date")
+
+
+def local_session_dates(index: pd.Index) -> pd.DatetimeIndex:
+    """New York calendar dates as a timezone-naive session index."""
+    index = pd.DatetimeIndex(index)
+    if index.tz is not None:
+        index = index.tz_convert("America/New_York").tz_localize(None)
+    return index.normalize()
+
+
+def before_date_mask(index: pd.Index, cut_before: date | str | pd.Timestamp) -> np.ndarray:
+    """Identify sessions strictly before a New York calendar date."""
+    cut = pd.Timestamp(cut_before).tz_localize(None).normalize()
+    return local_session_dates(index) < cut
+
+
+def before_date[FrameT: (pd.DataFrame, pd.Series)](
+    frame: FrameT, cut_before: date | str | pd.Timestamp
+) -> FrameT:
+    """Keep sessions strictly before a New York calendar date."""
+    return frame.loc[before_date_mask(frame.index, cut_before)]
 
 
 def conform_to_sessions(bars: pd.DataFrame, code: str = "XNYS", ticker: str = "?") -> pd.DataFrame:
@@ -69,7 +93,7 @@ def session_rows(bars: pd.DataFrame, code: str = "XNYS", ticker: str = "?") -> p
     cal_idx = sessions(conformed.index[0], conformed.index[-1], code)
     out = conformed.reindex(cal_idx)
     out.index.name = "date"
-    out["tradable"] = out[["open", "close"]].notna().all(axis=1)
+    out["tradable"] = tradable_mask(out)
     for d in out.index[~out["tradable"].to_numpy()]:
         log.info("%s: session %s has no bar: row kept, not tradable", ticker, d.date())
     return out

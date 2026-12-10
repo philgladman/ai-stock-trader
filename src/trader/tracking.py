@@ -138,7 +138,8 @@ def tracked_run(cfg: Config, kind: str, **tags: Any) -> Iterator[RunLogger]:
     run_name = f"{kind}-{cfg.experiment_hash()}"
     with mlflow.start_run(experiment_id=exp_id, run_name=run_name) as run:
         logger = RunLogger(mlflow, run.info.run_id)
-        mlflow.log_params(_flatten(cfg.model_dump(mode="json", exclude={"tracking": True})))
+        safe_config = cfg.safe_dump()
+        mlflow.log_params(_flatten({k: v for k, v in safe_config.items() if k != "tracking"}))
         logger.tags(
             {
                 "kind": kind,
@@ -148,5 +149,5 @@ def tracked_run(cfg: Config, kind: str, **tags: Any) -> Iterator[RunLogger]:
                 **tags,
             }
         )
-        logger.json(cfg.safe_dump(), "config.json")
+        logger.json(safe_config, "config.json")
         yield logger

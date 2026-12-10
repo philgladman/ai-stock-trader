@@ -9,7 +9,8 @@ import pandas as pd
 
 from trader.config import Config
 from trader.data.availability import same_session
-from trader.data.calendar import session_rows
+from trader.data.calendar import before_date, session_rows
+from trader.data.prices import tradable_mask
 from trader.data.snapshots import bars_hash, snapshot_hash
 from trader.features.build import build_features
 from trader.labels import label_ends, make_labels
@@ -36,9 +37,7 @@ class Dataset:
     @property
     def tradable(self) -> np.ndarray:
         """Sessions on which the target has a bar (others never trade)."""
-        if "tradable" in self.bars.columns:
-            return self.bars["tradable"].to_numpy(dtype=bool)
-        return np.ones(len(self.bars), dtype=bool)
+        return tradable_mask(self.bars)
 
     @property
     def input_hashes(self) -> dict[str, str]:
@@ -62,8 +61,7 @@ def make_dataset(
     research paths), every series is cut to sessions before it first, so no feature
     or label can read a bar dated on or after the holdout start."""
     if data_end is not None:
-        cut = pd.Timestamp(data_end)
-        bars = {t: b.loc[b.index < cut] for t, b in bars.items()}
+        bars = {t: before_date(b, data_end) for t, b in bars.items()}
     # Rows are every exchange session (NYSE by default) from the target's first to
     # its last bar; sessions without a bar are kept with tradable=False (audit R3).
     inputs = {t: bars[t] for t in [ticker, *context.values()]}
