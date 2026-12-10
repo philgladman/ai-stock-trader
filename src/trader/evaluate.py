@@ -1,4 +1,4 @@
-"""Walk-forward evaluation, locked-holdout scoring and model training."""
+"""Walk-forward research evaluation and development-period model training."""
 
 from __future__ import annotations
 
@@ -37,18 +37,16 @@ from trader.config import Config
 from trader.cv import (
     dev_end_by_date,
     holdout_bounds,
-    holdout_bounds_by_date,
     purged_train_indices,
     walk_forward_plan,
 )
 from trader.data.rates import CashRate, annualised, zero_cash
 from trader.data.store import bars_hash
 from trader.dataset import Dataset, make_dataset
-from trader.holdout_guard import claim_holdout, record_result
-from trader.holdout_guard import scored as holdout_scored
+from trader.holdout_guard import FrozenCandidateRequiredError
 from trader.labels import BUY, HOLD
 from trader.models import make_model
-from trader.prereg import code_hash, load_prereg, run_manifest
+from trader.prereg import code_hash, load_prereg
 from trader.redact import redact
 from trader.tracking import RunLogger, tracked_run
 from trader.trials import (
@@ -65,7 +63,7 @@ log = logging.getLogger(__name__)
 
 @dataclass
 class WindowResult:
-    """One fold (or the holdout window) simulated on its own: diagnostics only."""
+    """One fold simulated on its own: diagnostics only."""
 
     metrics: dict[str, Any]
     strategy: BacktestResult
@@ -355,7 +353,7 @@ def apply_deflated_sharpe(cfg: Config, results: list[dict], trial_class: str = E
     * ``dsr_all_trials``: N = every logged trial, retired exploratory ones included.
 
     The headline ``dsr``/``n_trials``/``sr0_annual`` is the Phase 2-only DSR only for a
-    registered Phase 2 trial (``trial_class == "phase2"``, ``trader evaluate --phase2``).
+    registered Phase 2 trial (``trial_class == "phase2"``).
     Every other run is exploratory and gets the all-trials-deflated DSR as its headline,
     so an undeflated N = 1 DSR is never the headline of an exploratory run.
     Returns the headline N.
@@ -408,7 +406,9 @@ def evaluate_config(
     cash: CashRate | None = None,
     trial_class: str = EXPLORATORY,
 ) -> tuple[list[dict], int, RunLogger]:
-    """Walk-forward every ticker on data before the pinned holdout, add DSR, log."""
+    """Walk-forward exploratory evaluation on data before the pinned holdout."""
+    if trial_class != EXPLORATORY:
+        raise FrozenCandidateRequiredError("non-exploratory evaluate_config")
     _require_cash(cfg, cash)
     bench = bars.get(cfg.benchmark) if cfg.benchmark else None
     with tracked_run(cfg, "evaluate", git_sha=_git_sha(), data_snapshot=data_snapshot) as run:
@@ -433,15 +433,8 @@ def evaluate_config(
 def holdout_dataset(
     ticker: str, bars: dict[str, pd.DataFrame], cfg: Config, context: dict[str, str]
 ) -> Dataset:
-    """The one-time scoring path: data up to and including the pinned holdout end."""
-    pre = load_prereg()
-    end = pd.Timestamp(pre.holdout_end) + pd.Timedelta(days=1)
-    ds = make_dataset(ticker, bars, cfg, context, data_end=end)
-    dev_end, hs = holdout_bounds_by_date(
-        pd.DatetimeIndex(ds.X.index), pd.Timestamp(pre.holdout_start), cfg.embargo
-    )
-    ds.bounds = (dev_end, hs)
-    return ds
+    """Reject legacy holdout dataset construction outside the frozen runner."""
+    raise FrozenCandidateRequiredError("holdout_dataset")
 
 
 def score_holdout(
@@ -452,56 +445,8 @@ def score_holdout(
     data_snapshot: str | None = None,
     cash: CashRate | None = None,
 ) -> dict:
-    """Score the pinned holdout ONCE, for all tickers in one claim.
-
-    Takes the ledger lock, refuses if the pinned holdout was already claimed or
-    scored, writes a claim record, then scores. ``datasets`` must come from
-    :func:`holdout_dataset`.
-    """
-    _require_cash(cfg, cash)
-    pre = load_prereg()
-    manifest = run_manifest()
-    with claim_holdout(cfg.experiment_hash(), manifest, force=force) as claim:
-        per_ticker: dict[str, Any] = {}
-        with tracked_run(
-            cfg,
-            "holdout",
-            git_sha=manifest["git_sha"],
-            data_snapshot=data_snapshot,
-            holdout_start=pre.holdout_start.isoformat(),
-            prior_scores=claim["prior_scorings"],
-            forced=claim["forced"],
-        ) as run:
-            for ticker, ds in datasets.items():
-                assert ds.bounds is not None
-                dev_end, holdout_start = ds.bounds
-                n = len(ds.X)
-                end = int(ds.X.index.searchsorted(pd.Timestamp(pre.holdout_end), side="right"))
-                train = purged_train_indices(
-                    dev_end, holdout_start, ds.label_end, cfg.embargo, ds.has_label
-                )
-                test = np.arange(holdout_start, min(end, n))
-                if len(test) == 0:
-                    raise ValueError(f"{ticker}: no rows inside the pinned holdout")
-                w = score_window(ds, train, test, cfg, benchmark_bars)
-                ledger, _ = continuous_report(
-                    ds.bars.iloc[test], w.predictions, cfg, benchmark_bars, cash
-                )
-                per_ticker[ticker] = {"ledger": ledger, "window_diagnostics": w.metrics}
-                run.summary(f"{ticker}/holdout", ledger)
-            record = {
-                "time": datetime.now(UTC).isoformat(),
-                "experiment": cfg.experiment_hash(),
-                "manifest": manifest,
-                "data_snapshot": data_snapshot,
-                "mlflow_run_id": run.run_id,
-                "prior_scorings": claim["prior_scorings"],
-                "forced": claim["forced"],
-                "tickers": per_ticker,
-            }
-            run.json(record, "holdout.json")
-        record_result(record)
-    return record
+    """Reject legacy single-ticker holdout scoring outside the frozen runner."""
+    raise FrozenCandidateRequiredError("score_holdout")
 
 
 def model_id(ds: Dataset, cfg: Config, code: str | None = None) -> str:
@@ -520,31 +465,34 @@ def model_id(ds: Dataset, cfg: Config, code: str | None = None) -> str:
 
 
 def train_and_save(ds: Dataset, cfg: Config, include_holdout: bool = False) -> Path:
-    """Fit on purged development rows (or all labelled rows) and save model + card.
+    """Fit on purged development rows and save model + card.
 
     The model is saved under ``models/<ticker>/<model_id>`` where the id covers
     the config, the code and the content of every input series (context included),
     so a refit on refreshed data never overwrites an older model.
 
-    ``include_holdout`` is refused unless the pinned holdout has been scored
-    (audit M7). Research callers pass a dataset from :func:`research_dataset`,
-    which contains nothing dated on or after the pinned holdout start.
+    Research callers pass a dataset from :func:`research_dataset`, which excludes
+    data from the pinned holdout. Training with the holdout requires the frozen
+    candidate runner.
     """
-    if include_holdout and not holdout_scored():
-        raise RuntimeError(
-            "--include-holdout needs the pinned holdout to have been scored once "
-            "with `trader holdout` first"
-        )
+    if include_holdout:
+        raise FrozenCandidateRequiredError("train_and_save(include_holdout=True)")
     if ds.bounds is not None:
         dev_end, holdout_start = ds.bounds
     else:
         dev_end, holdout_start = holdout_bounds(len(ds.X), cfg.cv.holdout_bars, cfg.embargo)
-    if include_holdout:
-        train = np.flatnonzero(ds.has_label)
-    else:
-        train = purged_train_indices(
-            dev_end, holdout_start, ds.label_end, cfg.embargo, ds.has_label
-        )
+    train = purged_train_indices(dev_end, holdout_start, ds.label_end, cfg.embargo, ds.has_label)
+    if len(train) == 0:
+        raise ValueError("no labeled development rows are available for training")
+    pre = load_prereg()
+    dates = pd.DatetimeIndex(ds.X.index)
+    label_end = ds.label_end[train]
+    if (
+        (dates[train] > pd.Timestamp(pre.dev_oos_end)).any()
+        or (label_end >= len(dates)).any()
+        or (dates[label_end] >= pd.Timestamp(pre.holdout_start)).any()
+    ):
+        raise FrozenCandidateRequiredError("training beyond the pinned development period")
     model = make_model(cfg.model.name, cfg.model.params, cfg.model.random_state)
     model.fit(ds.X.iloc[train], ds.y.iloc[train].astype(int))
     code = code_hash()
@@ -565,7 +513,7 @@ def train_and_save(ds: Dataset, cfg: Config, include_holdout: bool = False) -> P
         "labels": cfg.labels.model_dump(),
         "model": cfg.model.model_dump(),
         "train_period": [str(ds.X.index[train[0]].date()), str(ds.X.index[train[-1]].date())],
-        "includes_holdout": include_holdout,
+        "includes_holdout": False,
         "bars_hash": bars_hash(ds.bars),
         "approved": False,
     }

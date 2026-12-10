@@ -24,6 +24,7 @@ from trader.data.snapshots import record_snapshot
 from trader.data.store import DownloadError, cache_info, load_bars, load_bars_report
 from trader.dataset import make_dataset
 from trader.features.build import required_context
+from trader.holdout_guard import FrozenCandidateRequiredError
 from trader.prereg import load_prereg
 from trader.redact import redact
 from trader.tracking import display_uri
@@ -182,6 +183,9 @@ def cmd_features(args: argparse.Namespace) -> int:
 
 
 def cmd_evaluate(args: argparse.Namespace) -> int:
+    if args.phase2:
+        raise FrozenCandidateRequiredError("trader evaluate --phase2")
+
     from trader.evaluate import evaluate_config, trials_path
 
     cfg = _config(args)
@@ -190,8 +194,7 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
     bars = before_holdout(bars, holdout_start)
     cash = _cash(cfg, args, bars, end=holdout_start)
     snapshot = _snapshot(cfg, bars, cash, "evaluate", cut_before=holdout_start)
-    trial_class = "phase2" if args.phase2 else "exploratory"
-    results, trial_no, run = evaluate_config(cfg, bars, context, snapshot, cash, trial_class)
+    results, trial_no, run = evaluate_config(cfg, bars, context, snapshot, cash)
     for res in results:
         t = res["summary"]["ticker"]
         folds = pd.DataFrame(res["folds"])
@@ -252,20 +255,12 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
         "\nholdout (not scored):",
         "; ".join(f"{s['ticker']} {s['holdout_period']}" for s in summary.to_dict("records")),
     )
-    n_trials = int(summary["n_trials"].iloc[0])
     n_all = int(summary["n_trials_all"].iloc[0])
-    mode = str(summary["dsr_headline"].iloc[0]) if "dsr_headline" in summary else "all_trials"
-    if mode == "phase2_only":
-        dsr_note = (
-            f"Registered Phase 2 trial: headline DSR counts {n_trials} Phase 2 trial(s); "
-            f"dsr_all_trials counts all {n_all} logged trials."
-        )
-    else:
-        dsr_note = (
-            f"Exploratory run: headline DSR is dsr_all_trials, deflated by all {n_all} logged "
-            "trials including the retired exploratory ones; dsr_phase2_only is secondary "
-            f"({int(summary['n_trials_phase2'].iloc[0])} Phase 2 trial(s))."
-        )
+    dsr_note = (
+        f"Exploratory run: headline DSR is dsr_all_trials, deflated by all {n_all} logged "
+        "trials including the retired exploratory ones; dsr_phase2_only is secondary "
+        f"({int(summary['n_trials_phase2'].iloc[0])} Phase 2 trial(s))."
+    )
     print(f"\ntrial #{trial_no} logged to {trials_path()} (experiment {cfg.experiment_hash()}, "
           f"data snapshot {snapshot}). {dsr_note}")  # fmt: skip
     if run.active:
@@ -276,39 +271,21 @@ def cmd_evaluate(args: argparse.Namespace) -> int:
 
 
 def cmd_holdout(args: argparse.Namespace) -> int:
-    from trader.evaluate import holdout_dataset, score_holdout
-
-    cfg = _config(args)
-    bars, context = _load(cfg, args)
-    end = pd.Timestamp(load_prereg().holdout_end) + pd.Timedelta(days=1)
-    bars = before_holdout(bars, end)
-    cash = _cash(cfg, args, bars, end=end)
-    bench = bars.get(cfg.benchmark) if cfg.benchmark else None
-    datasets = {t: holdout_dataset(t, bars, cfg, context) for t in cfg.tickers}
-    rec = score_holdout(
-        datasets,
-        cfg,
-        bench,
-        force=args.force,
-        data_snapshot=_snapshot(cfg, bars, cash, "holdout", cut_before=end),
-        cash=cash,
-    )
-    print(json.dumps(redact(rec), indent=2, default=str))
-    return 0
+    raise FrozenCandidateRequiredError("trader holdout")
 
 
 def cmd_train(args: argparse.Namespace) -> int:
-    from trader.evaluate import holdout_dataset, research_dataset, train_and_save
+    if args.include_holdout:
+        raise FrozenCandidateRequiredError("trader train --include-holdout")
+
+    from trader.evaluate import research_dataset, train_and_save
 
     cfg = _config(args)
     bars, context = _load(cfg, args)
     for t in cfg.tickers:
-        if args.include_holdout:
-            ds = holdout_dataset(t, bars, cfg, context)
-        else:
-            ds = research_dataset(t, bars, cfg, context)
+        ds = research_dataset(t, bars, cfg, context)
         snap = record_snapshot(ds.inputs, cfg.data.snapshot_dir, "train", extra={"ticker": t})
-        out = train_and_save(ds, cfg, include_holdout=args.include_holdout)
+        out = train_and_save(ds, cfg)
         print("saved", out, f"(inputs snapshot {snap})")
     return 0
 
@@ -337,16 +314,20 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument(
         "--phase2",
         action="store_true",
-        help="log this run as a Phase 2 panel trial (counts towards the headline DSR)",
+        help="requires the frozen Phase 2 candidate runner (unavailable)",
     )
     sp.set_defaults(func=cmd_evaluate)
-    sp = common(sub.add_parser("holdout", help="score the locked holdout ONCE per config"))
+    sp = common(sub.add_parser("holdout", help="score the locked holdout (unavailable)"))
     sp.add_argument("--model", help="override model.name")
-    sp.add_argument("--force", action="store_true", help="re-score an already-scored holdout")
+    sp.add_argument("--force", action="store_true", help="does not bypass the disabled runner")
     sp.set_defaults(func=cmd_holdout)
     sp = common(sub.add_parser("train", help="fit on the development period and save model + card"))
     sp.add_argument("--model", help="override model.name")
-    sp.add_argument("--include-holdout", action="store_true", help="only after holdout is scored")
+    sp.add_argument(
+        "--include-holdout",
+        action="store_true",
+        help="requires the frozen Phase 2 candidate runner (unavailable)",
+    )
     sp.set_defaults(func=cmd_train)
     return p
 
@@ -354,7 +335,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except FrozenCandidateRequiredError as exc:
+        print(exc, file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
