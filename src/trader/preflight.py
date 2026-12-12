@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict
 
@@ -16,10 +16,10 @@ from trader.config import DEFAULT_CONTEXT, DEFAULT_FEATURES, DataConfig
 from trader.data.availability import same_session
 from trader.data.calendar import align_to_calendar, before_date, sessions
 from trader.data.prices import has_raw, tradable_mask
-from trader.data.quality import clean_bars
+from trader.data.quality import QualityReport, clean_bars
 from trader.data.rates import DTB3, cash_returns, fred_cache_path, read_rate
 from trader.data.snapshots import bars_hash
-from trader.data.store import INTERVAL, cache_path, read_bars, validate_bars
+from trader.data.store import INTERVAL, BarFile, cache_path, read_bars, validate_bars
 from trader.data.universe import (
     Declaration,
     MembershipInterval,
@@ -251,6 +251,28 @@ def _member_schedule(
     return required
 
 
+def normalize_development_bars(
+    source: BarFile, symbol: str, start: date, cut: date
+) -> tuple[pd.DataFrame, QualityReport, datetime]:
+    """Validate the cache receipt and return the same bounded frame checked by preflight."""
+    if not isinstance(source.meta, dict) or any(
+        source.meta.get(key) != value
+        for key, value in {"ticker": symbol, "source": "yahoo", "interval": INTERVAL}.items()
+    ):
+        raise ValueError("Yahoo cache identity or interval does not match")
+    stamp = source.meta.get("downloaded_at")
+    if not isinstance(stamp, str):
+        raise ValueError("missing download timestamp")
+    fetched_at = datetime.fromisoformat(stamp)
+    if fetched_at.tzinfo is None:
+        raise ValueError("invalid download timestamp")
+    bounded = before_date(source.bars, cut)
+    frame = validate_bars(bounded, symbol).loc[pd.Timestamp(start) :]
+    as_of = min(pd.Timestamp(fetched_at), pd.Timestamp(cut, tz="America/New_York"))
+    frame, quality = clean_bars(frame, symbol, as_of=as_of)
+    return frame, quality, fetched_at
+
+
 def _inspect_bars(
     symbol: str,
     cache_dir: Path,
@@ -273,29 +295,17 @@ def _inspect_bars(
     path = cache_path(cache_dir, "yahoo", symbol)
     try:
         source = read_bars(path, cut_before=window.cut)
-        if not isinstance(source.meta, dict) or any(
-            source.meta.get(key) != value
-            for key, value in {"ticker": symbol, "source": "yahoo", "interval": INTERVAL}.items()
-        ):
-            issue("invalid_cache", "Yahoo cache identity or interval does not match.")
-            return None
-        stamp = source.meta.get("downloaded_at")
-        if not isinstance(stamp, str):
-            raise ValueError("missing download timestamp")
-        fetched_at = pd.Timestamp(stamp)
-        if pd.isna(fetched_at) or fetched_at.tz is None:
-            raise ValueError("invalid download timestamp")
-        bounded = before_date(source.bars, window.cut)
-        frame = validate_bars(bounded, symbol).loc[pd.Timestamp(window.start) :]
-        as_of = min(fetched_at, pd.Timestamp(window.cut, tz="America/New_York"))
-        frame, quality = clean_bars(frame, symbol, as_of=as_of)
+        frame, quality, _ = normalize_development_bars(source, symbol, window.start, window.cut)
         raw = has_raw(frame)
         usable = tradable_mask(frame) if require_raw else _close_mask(frame)
     except FileNotFoundError:
         issue("missing_cache", "Yahoo cache file is absent.")
         return None
     except (OSError, KeyError, TypeError, ValueError, NotImplementedError):
-        issue("invalid_cache", "Yahoo cache could not be validated, including its download time.")
+        issue(
+            "invalid_cache",
+            "Yahoo cache data or its identity and download time could not be validated.",
+        )
         return None
     if require_raw and not raw:
         issue("adjusted_only", "Yahoo cache has no raw execution prices and actions.")

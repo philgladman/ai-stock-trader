@@ -165,7 +165,13 @@ def download_fred(
     return before_date(rate, cut_before) if cut_before is not None else rate
 
 
-def write_rate(path: Path, rate: pd.Series, source: str) -> dict[str, Any]:
+def write_rate(
+    path: Path,
+    rate: pd.Series,
+    source: str,
+    *,
+    downloaded_at: datetime | None = None,
+) -> dict[str, Any]:
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -174,7 +180,7 @@ def write_rate(path: Path, rate: pd.Series, source: str) -> dict[str, Any]:
         "series": rate.name,
         "source": source,
         "units": "percent, discount basis",
-        "downloaded_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "downloaded_at": (downloaded_at or datetime.now(UTC)).isoformat(timespec="seconds"),
         "rows": len(rate),
         "first_date": str(obs.index[0].date()) if len(obs) else None,
         "last_date": str(obs.index[-1].date()) if len(obs) else None,
