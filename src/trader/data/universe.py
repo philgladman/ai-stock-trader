@@ -75,13 +75,15 @@ def _unique_keys(fields: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def load_manifest(path: Path) -> tuple[UniverseManifest, str]:
     payload = path.read_bytes()
+    return parse_manifest(payload), hashlib.sha256(payload).hexdigest()
+
+
+def parse_manifest(payload: bytes) -> UniverseManifest:
     # Detect ambiguous duplicate declarations before typed JSON parsing.
     data = json.loads(payload, object_pairs_hook=_unique_keys)
     if not isinstance(data, dict) or type(data.get("schema_version")) is not int:
         raise ValueError("manifest schema_version must be an integer")
-    return UniverseManifest.model_validate_json(payload, strict=True), hashlib.sha256(
-        payload
-    ).hexdigest()
+    return UniverseManifest.model_validate_json(payload, strict=True)
 
 
 def declaration_sha256(declaration: Declaration) -> str:

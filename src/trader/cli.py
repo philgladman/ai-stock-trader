@@ -299,6 +299,16 @@ def cmd_train(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_phase2_findings(report: dict) -> None:
+    for key in ("blockers", "diagnostics"):
+        for issue in report[key]:
+            labels = " ".join(v for v in (issue.get("security_id"), issue.get("symbol")) if v)
+            identity = f" ({labels})" if labels else ""
+            print(f"{key[:-1]} {issue['code']}{identity}: {issue['message']}")
+    for limitation in report["limitations"]:
+        print(limitation)
+
+
 def cmd_preflight_phase2(args: argparse.Namespace) -> int:
     from trader.preflight import run_preflight
 
@@ -318,13 +328,21 @@ def cmd_preflight_phase2(args: argparse.Namespace) -> int:
                 f"Rebalance coverage: at least {rank['minimum_mapped_executable']} "
                 f"mapped executable members at every check (top K = {window['top_k']})."
             )
-        for key in ("blockers", "diagnostics"):
-            for issue in report[key]:
-                labels = " ".join(v for v in (issue.get("security_id"), issue.get("symbol")) if v)
-                identity = f" ({labels})" if labels else ""
-                print(f"{key[:-1]} {issue['code']}{identity}: {issue['message']}")
-        for limitation in report["limitations"]:
-            print(limitation)
+        _print_phase2_findings(report)
+    return 1 if report["blockers"] else 0
+
+
+def cmd_prepare_phase2(args: argparse.Namespace) -> int:
+    from trader.prepare import prepare_phase2
+
+    report = prepare_phase2(args.universe, args.source_cache, args.output, args.yahoo_reference)
+    if args.json:
+        print(json.dumps(report, sort_keys=True, indent=2, allow_nan=False))
+    else:
+        print(f"Phase 2 development bundle: {report['status']}")
+        if report["status"] == "prepared":
+            print(f"Bundle ID: {report['bundle_id']}")
+        _print_phase2_findings(report)
     return 1 if report["blockers"] else 0
 
 
@@ -383,6 +401,26 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--cache-dir", type=Path, default=Path("data/raw"), help="local raw cache root")
     sp.add_argument("--json", action="store_true", help="print a strict JSON report")
     sp.set_defaults(func=cmd_preflight_phase2)
+    sp = sub.add_parser(
+        "prepare-phase2",
+        help="package locally checked Phase 2 development inputs",
+        description="Prepare an offline, bounded bundle from supplied Yahoo and FRED caches.",
+        epilog=(
+            "Use the same universe JSON as preflight-phase2. The Yahoo reference should identify "
+            "the supplied acquisition of as-traded prices and actions. Both source and staged "
+            "inputs must pass identical preflight checks before publication."
+        ),
+    )
+    sp.add_argument("--universe", type=Path, required=True, help="versioned local universe JSON")
+    sp.add_argument("--source-cache", type=Path, required=True, help="vetted local raw cache root")
+    sp.add_argument(
+        "--output", type=Path, required=True, help="new bundle directory under an existing parent"
+    )
+    sp.add_argument(
+        "--yahoo-reference", required=True, help="credential-free reference for the Yahoo inputs"
+    )
+    sp.add_argument("--json", action="store_true", help="print a strict JSON report")
+    sp.set_defaults(func=cmd_prepare_phase2)
     return p
 
 

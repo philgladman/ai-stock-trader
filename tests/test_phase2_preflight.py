@@ -1,7 +1,8 @@
-"""Phase 2 data preflight with synthetic membership, bars and rates."""
+"""Phase 2 data preparation and preflight with synthetic membership, bars and rates."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -12,9 +13,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from trader import prepare
 from trader.data.calendar import sessions
-from trader.data.rates import fred_cache_path, write_rate
-from trader.data.store import cache_path, write_bars
+from trader.data.rates import fred_cache_path, read_rate, write_rate
+from trader.data.store import cache_path, read_bars, write_bars
 from trader.prereg import load_prereg
 
 START = date(2016, 1, 4)
@@ -405,4 +407,223 @@ def test_preflight_cli_reports_strict_json_and_meaningful_exit_status(inputs, ca
 
     with pytest.raises(SystemExit) as error:
         cli.main(["preflight-phase2"])
+    assert error.value.code == 2
+
+
+YAHOO_REFERENCE = "synthetic local Yahoo cache, source version 7"
+
+
+def tree_bytes(path):
+    return {
+        child.relative_to(path): child.read_bytes() for child in path.rglob("*") if child.is_file()
+    }
+
+
+def test_prepare_publishes_only_bounded_verified_inputs_without_touching_originals(
+    inputs, tmp_path, monkeypatch
+):
+    import pyarrow.parquet as pq
+
+    from trader.data import rates, yahoo
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("preparation contacted a provider")
+
+    monkeypatch.setattr(yahoo, "download_bars", unexpected)
+    monkeypatch.setattr(rates, "download_fred", unexpected)
+    inputs.write_manifest()
+    # Unrelated files must never be copied just because they share the cache root.
+    inputs.write_prices("TSTEXTRA")
+    padded = inputs.write_prices("TSTA")
+    weekend = pd.Timestamp("2017-06-03")
+    before_start = pd.Timestamp("2015-12-31")
+    padded.loc[weekend] = padded.iloc[0]
+    padded.loc[before_start] = padded.iloc[0]
+    inputs.write_prices("TSTA", frame=padded.sort_index())
+    source_before = tree_bytes(inputs.cache)
+    manifest_before = inputs.path.read_bytes()
+    seen = set()
+    read_table = pq.read_table
+
+    def fenced_read(path, *args, **kwargs):
+        if Path(path).is_relative_to(inputs.cache):
+            seen.add(Path(path).name)
+            filters = kwargs.get("filters")
+            assert filters and filters[0][1] == "<"
+            assert pd.Timestamp(filters[0][2]) == pd.Timestamp(CUT)
+        return read_table(path, *args, **kwargs)
+
+    monkeypatch.setattr(pq, "read_table", fenced_read)
+    out = tmp_path / "prepared"
+    report = prepare.prepare_phase2(inputs.path, inputs.cache, out, YAHOO_REFERENCE)
+
+    assert report["status"] == "prepared" and report["blockers"] == []
+    assert report["preflight"]["status"] == "passed"
+    assert seen == {"TSTA.parquet", "TSTB.parquet", "SPY.parquet", "_VIX.parquet", "DTB3.parquet"}
+    assert tree_bytes(inputs.cache) == source_before
+    assert inputs.path.read_bytes() == manifest_before == (out / "universe.json").read_bytes()
+    assert not list(tmp_path.glob(".prepared.stage-*"))
+    assert not list(tmp_path.glob("ledgers/*"))
+
+    identity = json.loads((out / "bundle.json").read_text())
+    saved_preflight = json.loads((out / "preflight.json").read_text())
+    assert identity["bundle_id"] == report["bundle_id"]
+    assert identity["yahoo_reference"] == YAHOO_REFERENCE
+    assert identity["input_fingerprints"] == saved_preflight["input_fingerprints"]
+    assert prepare.run_preflight(out / "universe.json", out / "raw") == saved_preflight
+    assert set(identity["files"]) | {"bundle.json"} == {p.as_posix() for p in tree_bytes(out)}
+    for relative, digest in identity["files"].items():
+        assert hashlib.sha256((out / relative).read_bytes()).hexdigest() == digest
+    for symbol in ("TSTA", "TSTB", "SPY", "^VIX"):
+        bars = read_bars(cache_path(out / "raw", "yahoo", symbol))
+        original = read_bars(cache_path(inputs.cache, "yahoo", symbol), cut_before=CUT)
+        assert bars.meta["downloaded_at"] == original.meta["downloaded_at"]
+        assert len(bars.bars) and (bars.bars.index < pd.Timestamp(CUT)).all()
+        expected = (
+            original.bars.drop([weekend, before_start]) if symbol == "TSTA" else original.bars
+        )
+        pd.testing.assert_frame_equal(bars.bars, expected)
+    cash, meta = read_rate(fred_cache_path(out / "raw"))
+    original_rate, original_meta = read_rate(fred_cache_path(inputs.cache), cut_before=CUT)
+    assert meta["downloaded_at"] == original_meta["downloaded_at"]
+    assert len(cash) and (cash.index < pd.Timestamp(CUT)).all()
+    pd.testing.assert_series_equal(cash, original_rate)
+
+
+def test_prepare_with_missing_inputs_is_retryable_and_does_not_publish_a_partial_bundle(
+    inputs, tmp_path
+):
+    inputs.manifest["yahoo_symbols"]["intervals"][0]["symbol"] = "NOTCACHED"
+    inputs.write_manifest()
+    out = tmp_path / "prepared"
+    report = prepare.prepare_phase2(inputs.path, inputs.cache, out, YAHOO_REFERENCE)
+    assert report["status"] == "blocked"
+    assert {"missing_cache", "insufficient_rank_candidates"} <= issue_codes(report)
+    assert not out.exists() and not list(tmp_path.glob(".prepared.stage-*"))
+
+    inputs.write_prices("NOTCACHED")
+    report = prepare.prepare_phase2(inputs.path, inputs.cache, out, YAHOO_REFERENCE)
+    assert report["status"] == "prepared"
+    assert cache_path(out / "raw", "yahoo", "NOTCACHED").is_file()
+
+
+def test_prepare_repeats_identically_on_new_destination_without_overwriting_existing(
+    inputs, tmp_path
+):
+    inputs.write_manifest()
+    first, second = tmp_path / "prepared-1", tmp_path / "prepared-2"
+    original = prepare.prepare_phase2(inputs.path, inputs.cache, first, YAHOO_REFERENCE)
+    repeated = prepare.prepare_phase2(inputs.path, inputs.cache, second, YAHOO_REFERENCE)
+    assert original["status"] == repeated["status"] == "prepared"
+    assert original["bundle_id"] == repeated["bundle_id"]
+    expected = tree_bytes(first)
+    assert expected == tree_bytes(second)
+
+    blocked = prepare.prepare_phase2(inputs.path, inputs.cache, first, "another Yahoo source")
+    assert blocked["status"] == "blocked" and "output_exists" in issue_codes(blocked)
+    assert tree_bytes(first) == expected
+
+
+def test_prepare_declines_changed_input_after_source_preflight(inputs, tmp_path, monkeypatch):
+    inputs.write_manifest()
+    bars = inputs.write_prices("TSTA")
+    real_preflight = prepare.run_preflight
+
+    def preflight_then_change(source_manifest, cache):
+        result = real_preflight(source_manifest, cache)
+        if cache == inputs.cache:
+            bars.loc[pd.Timestamp(FIRST_OOS), ["close", "raw_close"]] += 0.01
+            inputs.write_prices("TSTA", frame=bars)
+        return result
+
+    monkeypatch.setattr(prepare, "run_preflight", preflight_then_change)
+    out = tmp_path / "prepared"
+    result = prepare.prepare_phase2(inputs.path, inputs.cache, out, YAHOO_REFERENCE)
+
+    assert result["status"] == "blocked"
+    assert "fingerprint_mismatch" in issue_codes(result)
+    assert not out.exists() and not list(tmp_path.glob(".prepared.stage-*"))
+
+
+@pytest.mark.parametrize(
+    ("case", "code"),
+    [
+        ("absent", "invalid_manifest"),
+        ("bad_yahoo_reference", "invalid_reference"),
+        ("bad_universe_reference", "unsafe_manifest_provenance"),
+    ],
+)
+def test_prepare_rejects_unusable_manifest_or_private_reference_before_cache_checks(
+    inputs, tmp_path, monkeypatch, case, code
+):
+    def unexpected(*args, **kwargs):
+        pytest.fail("preparation opened preflight with a missing or unsafe input")
+
+    monkeypatch.setattr(prepare, "run_preflight", unexpected)
+    private_ref = "https://demo-user:FAKE-PW-9a@vendor.invalid/private"
+    if case == "bad_universe_reference":
+        inputs.manifest["membership"]["reference"] = private_ref
+    if case != "absent":
+        inputs.write_manifest()
+    yahoo_reference = private_ref if case == "bad_yahoo_reference" else YAHOO_REFERENCE
+    out = tmp_path / "prepared"
+    report = prepare.prepare_phase2(inputs.path, inputs.cache, out, yahoo_reference)
+
+    assert report["status"] == "blocked" and code in issue_codes(report)
+    assert "FAKE-PW-9a" not in json.dumps(report)
+    assert not out.exists() and not list(tmp_path.glob(".prepared.stage-*"))
+
+
+@pytest.mark.parametrize("via_alias", [False, True])
+def test_prepare_cannot_publish_inside_the_shared_raw_tree(
+    inputs, tmp_path, monkeypatch, via_alias
+):
+    inputs.write_manifest()
+    checkout = tmp_path / "checkout"
+    shared = checkout / "data" / "raw"
+    shared.mkdir(parents=True)
+    sentinel = shared / "original"
+    sentinel.write_text("keep")
+    monkeypatch.setattr(prepare, "repo_root", lambda: checkout)
+    if via_alias:
+        alias = tmp_path / "raw-alias"
+        alias.symlink_to(shared, target_is_directory=True)
+        out = alias / "prepared"
+    else:
+        out = shared / "prepared"
+    report = prepare.prepare_phase2(inputs.path, inputs.cache, out, YAHOO_REFERENCE)
+
+    assert report["status"] == "blocked"
+    assert "shared_cache_output" in issue_codes(report)
+    assert tree_bytes(shared) == {Path("original"): b"keep"}
+
+
+def test_prepare_cli_uses_strict_json_and_exit_codes(inputs, tmp_path, capsys):
+    from trader import cli
+
+    def invalid_constant(value):
+        pytest.fail(f"preparation printed a non-JSON constant: {value}")
+
+    inputs.write_manifest()
+    out = tmp_path / "prepared"
+    args = [
+        "prepare-phase2",
+        "--universe",
+        str(inputs.path),
+        "--source-cache",
+        str(inputs.cache),
+        "--output",
+        str(out),
+        "--yahoo-reference",
+        YAHOO_REFERENCE,
+        "--json",
+    ]
+    assert cli.main(args) == 0
+    accepted = json.loads(capsys.readouterr().out, parse_constant=invalid_constant)
+    assert accepted["status"] == "prepared"
+    assert cli.main(args) == 1
+    blocked = json.loads(capsys.readouterr().out, parse_constant=invalid_constant)
+    assert blocked["status"] == "blocked" and "output_exists" in issue_codes(blocked)
+    with pytest.raises(SystemExit) as error:
+        cli.main(["prepare-phase2"])
     assert error.value.code == 2
