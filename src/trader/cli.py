@@ -299,6 +299,35 @@ def cmd_train(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_preflight_phase2(args: argparse.Namespace) -> int:
+    from trader.preflight import run_preflight
+
+    report = run_preflight(args.universe, args.cache_dir)
+    if args.json:
+        print(json.dumps(report, sort_keys=True, indent=2, allow_nan=False))
+    else:
+        window = report["window"]
+        print(f"Phase 2 local data checks: {report['status']}")
+        print(
+            f"Development OOS {window['first_oos_decision']} through {window['dev_oos_end']}. "
+            f"Input dates strictly before {window['cut_before']}."
+        )
+        rank = report["coverage"].get("rank")
+        if rank is not None:
+            print(
+                f"Rebalance coverage: at least {rank['minimum_mapped_executable']} "
+                f"mapped executable members at every check (top K = {window['top_k']})."
+            )
+        for key in ("blockers", "diagnostics"):
+            for issue in report[key]:
+                labels = " ".join(v for v in (issue.get("security_id"), issue.get("symbol")) if v)
+                identity = f" ({labels})" if labels else ""
+                print(f"{key[:-1]} {issue['code']}{identity}: {issue['message']}")
+        for limitation in report["limitations"]:
+            print(limitation)
+    return 1 if report["blockers"] else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="trader", description=(__doc__ or "trader").splitlines()[0])
     p.add_argument("-v", "--verbose", action="store_true")
@@ -338,6 +367,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="requires the frozen Phase 2 candidate runner (unavailable)",
     )
     sp.set_defaults(func=cmd_train)
+    sp = sub.add_parser(
+        "preflight-phase2",
+        help="check local development data coverage for the locked Phase 2 design",
+        description="Read-only offline checks of local Phase 2 development inputs.",
+        epilog=(
+            "Universe JSON: schema_version=1, membership and yahoo_symbols sections. Each section "
+            "declares source, version or reference, coverage_start, coverage_end, and intervals. "
+            "Rows carry security_id, start, and end; Yahoo rows also carry symbol. Dates are "
+            "YYYY-MM-DD, starts inclusive and ends exclusive. A null row end uses the section's "
+            "coverage end. Supply development-only declarations and use stable security IDs."
+        ),
+    )
+    sp.add_argument("--universe", type=Path, required=True, help="versioned local universe JSON")
+    sp.add_argument("--cache-dir", type=Path, default=Path("data/raw"), help="local raw cache root")
+    sp.add_argument("--json", action="store_true", help="print a strict JSON report")
+    sp.set_defaults(func=cmd_preflight_phase2)
     return p
 
 
