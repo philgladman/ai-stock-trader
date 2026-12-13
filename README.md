@@ -9,7 +9,7 @@ Research harness for machine-learning trading signals, built so that a backtest 
 ```
 src/trader/
   config.py          typed config (pydantic) loaded from configs/*.yaml
-  data/              store.py (range-checked Parquet cache + provenance), snapshots.py (immutable snapshots), quality.py (bar checks), calendar.py (NYSE sessions), availability.py (when each source is final), prices.py (raw prices and corporate actions), rates.py (T-bill cash rate), yahoo.py, alpaca.py
+  data/              store.py (range-checked Parquet cache + provenance), snapshots.py (immutable snapshots), parquet.py (Parquet reads with an exclusive date cutoff), quality.py (bar checks), calendar.py (NYSE sessions), availability.py (when each source is final), prices.py (raw prices and corporate actions), rates.py (T-bill cash rate), universe.py (version-1 dated membership and Yahoo symbol declarations), yahoo.py, alpaca.py
   features/          technical.py, cross_asset.py, build.py: causal features only
   labels.py          open-to-open forward-return labels matching the fills
   cv.py              purged + embargoed walk-forward, locked holdout
@@ -19,6 +19,8 @@ src/trader/
   evaluate.py        exploratory walk-forward, development training + model card
   trials.py          fixed trial ledger and DSR trial counts
   holdout_guard.py   one-shot claim and result tracking for a future frozen runner
+  preflight.py       offline Phase 2 development data coverage checks
+  prepare.py         packages checked Phase 2 development inputs into an immutable bundle
   prereg/            locked Phase 2 pre-registration and committed trial log
   tracking.py        MLflow runs for exploratory evaluate and development train
   redact.py          masks credentials in every dump, print and record
@@ -113,6 +115,43 @@ Uninvested cash earns the 3-month Treasury bill rate from FRED series [DTB3](htt
 **Raw prices for execution.** Yahoo stores adjusted OHLC plus raw traded prices, dividends, and splits. Adjusted prices feed features and labels. A raw execution frame requires raw open and close, dividend, and split columns. An unusable raw quote makes only that session untradable, even if its adjusted quote is valid. Known splits and dividends still affect the position on missing-price sessions, and raw execution continues on other sessions. Adjusted execution remains available for genuinely adjusted-only inputs. A partially specified raw schema is rejected.
 
 **Alpaca is not a research source.** `data.source: alpaca` uses Alpaca's free IEX feed, a small share of consolidated volume, with history from 2016. Research and the pre-registration stay on Yahoo. Alpaca bars are cached under their own alias (`data/raw/alpaca_iex/`) and research commands warn when it is selected; a proxy series from Alpaca must get its own context alias if it ever feeds a model.
+
+### Phase 2 development data checks
+
+Two offline commands check and package the local inputs for the registered Phase 2 window. Neither downloads data, fits a model, logs a trial, or writes to the trial or holdout ledgers.
+
+```bash
+trader preflight-phase2 --universe universe.json                    # read-only coverage checks (default --cache-dir data/raw)
+trader preflight-phase2 --universe universe.json --cache-dir data/raw --json
+trader prepare-phase2 --universe universe.json --source-cache data/raw \
+  --output data/phase2/<bundle-name> --yahoo-reference "<how the Yahoo cache was acquired>"
+```
+
+**Universe JSON (version 1).** `--universe` points at a local JSON file declaring dated S&P 500 membership and the historical Yahoo symbol for each security (`trader.data.universe`):
+
+- `schema_version`: the integer `1`. Unknown keys and duplicate JSON keys are rejected.
+- `membership` and `yahoo_symbols`: two sections. Each declares `source`, a `version` or `reference` (at least one), `coverage_start`, `coverage_end`, and `intervals`.
+- `intervals`: membership rows carry `security_id`, `start` and `end`; `yahoo_symbols` rows also carry `symbol`. Dates are `YYYY-MM-DD`, starts are inclusive and ends exclusive, and a null `end` means the section's `coverage_end`. Use stable security IDs across ticker renames, and keep intervals for one security from overlapping.
+- Coverage: membership must be declared from the price-window start (2011-12-05) through a date after the development OOS end (2025-11-03); Yahoo symbols through a date after the last pre-holdout session. Neither may extend past the holdout start (2025-12-04).
+
+**`trader preflight-phase2`** (`--universe`, optional `--cache-dir`, default `data/raw`, optional `--json`) reads only rows before 2025-12-04 and checks:
+
+- the manifest itself, including declared coverage and overlapping intervals;
+- that every member has a Yahoo symbol on each active development session, and that no development session is without a member;
+- each mapped member's Yahoo cache under `<cache-dir>/yahoo/1d/`, which must be a valid Yahoo daily file with raw execution prices and corporate actions;
+- `SPY` (priced at both development OOS boundaries), `RSP`, `^VIX` (its as-of context features on development decisions) and a genuine FRED `DTB3` cache at `<cache-dir>/fred/DTB3.parquet` covering development accrual;
+- that at least 50 mapped members have usable prices on every 20-session rebalance date.
+
+Problems are reported as blockers or diagnostics. The status is `passed` (exit 0) or `blocked` (exit 1). A pass covers these local checks only: declared provenance does not certify point-in-time membership or historical vendor vintages, the member count is an upper bound rather than an eligibility check, and a pass does not freeze a candidate.
+
+**`trader prepare-phase2`** (`--universe`, `--source-cache`, `--output`, `--yahoo-reference`, optional `--json`) runs preflight on the source cache, copies only the checked Yahoo series and `DTB3`, bounded to the pre-holdout development rows, into a temporary directory, and runs preflight again. It publishes only if both reports pass with identical pre-registration, window, universe and input fingerprints. The published bundle contains:
+
+- `universe.json`: the manifest bytes, unchanged;
+- `raw/`: the bounded Yahoo and FRED Parquet files, in the same layout as the cache;
+- `preflight.json`: the staged preflight report;
+- `bundle.json`: the Yahoo reference, hashes, fingerprints, per-file SHA-256 checksums, and a `bundle_id` over those fields.
+
+`--output` must be a new directory under an existing parent, separate from the source cache and from the shared `data/raw` tree, which is never modified. `--yahoo-reference` must be credential-free text identifying the supplied Yahoo acquisition. The status is `prepared` (exit 0, printing the bundle ID) or `blocked` (exit 1, and nothing is published). A bundle records reproducible local inputs; it does not independently verify universe provenance or price identity.
 
 ### Experiment tracking (MLflow)
 
