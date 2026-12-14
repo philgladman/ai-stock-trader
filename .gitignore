@@ -24,3 +24,6 @@ __pycache__/
 
 # Fixed trial and holdout ledgers (runtime; the committed record is in src/trader/prereg)
 /ledgers/
+
+# Local record-backup snapshots (uploaded to Google Drive)
+/backups/

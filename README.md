@@ -178,6 +178,33 @@ mlflow ui --backend-store-uri sqlite:///mlruns/mlflow.db --default-artifact-root
 
 The trial ledger and the holdout guard log are in fixed locations, independent of `artifacts_dir`: the committed trial record `src/trader/prereg/trial_ledger.jsonl` plus the runtime logs `ledgers/trials.jsonl` and `ledgers/holdout_log.jsonl` (git-ignored; back them up). Each record carries its MLflow run id and a run manifest. The old `artifacts/trials.jsonl` and `artifacts/holdout_log.jsonl` are historical only.
 
+### Record backups (Google Drive)
+
+`ledgers/trials.jsonl`, `ledgers/holdout_log.jsonl` and `mlruns/` are git-ignored, so a checkout does not protect them. They record how many trials were run and that the holdout was scored once. `trader backup` snapshots them, with the committed `src/trader/prereg/trial_ledger.jsonl`, into Google Drive folder `ai-stock-trader/backups` (the repo owner's choice; not S3).
+
+```bash
+trader backup create                       # snapshot into backups/ (local, git-ignored)
+trader backup create --upload              # snapshot, upload to Drive with rclone, download again and verify
+trader backup verify backups/<name>.tar.gz # check an archive against its .manifest.json
+trader backup restore backups/<name>.tar.gz --to restored/<name>   # verify, then extract into a new directory
+trader backup list-remote                  # list files in the Drive backup folder
+```
+
+- **Snapshot:** `records-<UTC timestamp>.tar.gz` plus `records-<UTC timestamp>.manifest.json`. The manifest lists the SHA-256 and size of every file and of the archive, the line counts of both runtime ledgers, which records were absent, and the git HEAD. A copy of the manifest is inside the archive. Add `--label <letters/digits>` to name a second snapshot taken in the same second.
+- **Never overwritten:** snapshots are published with exclusive links, so a name clash fails instead of replacing a file. Uploads use `rclone copyto --ignore-existing`, and the read-back compares SHA-256, so a different file already in Drive under the same name is kept and reported. Nothing deletes old snapshots.
+- **Consistent copies:** `mlflow.db` is copied with SQLite's online backup API. A ledger whose last line is still being written is cut back to its last complete line, and the manifest records that.
+- **Restore** only extracts into a new directory; move the restored files into place yourself after checking them.
+
+**One-time rclone setup** (free; do it on each machine that takes backups):
+
+1. Install rclone: `brew install rclone` on macOS, or see [rclone.org/install](https://rclone.org/install/) on Linux.
+2. Run `rclone config` and create a remote named `gdrive` of type `drive` (Google Drive). Leave `client_id` empty to use rclone's shared client, choose scope `drive` (the `drive.file` scope only sees files rclone itself created, so it cannot find the existing `ai-stock-trader` folder), and sign in with the Google account that owns the `ai-stock-trader` folder. rclone stores its token in its own config file (`rclone config file` shows where); never commit that file.
+3. Check it: `rclone lsf gdrive:ai-stock-trader/backups`.
+
+The destination is configurable without code changes: `--remote` / `TRADER_BACKUP_RCLONE_REMOTE` (default `gdrive`), `--drive-path` / `TRADER_BACKUP_DRIVE_PATH` (default `ai-stock-trader/backups`), and `--folder-id` / `TRADER_BACKUP_DRIVE_FOLDER_ID`, which targets a folder by id instead of by path. No credentials live in the repo.
+
+Take a backup after every registered trial and before and after the holdout is scored. Older manual MLflow archives (`mlflow-<date>.tar.gz`) are in `ai-stock-trader/mlflow-backups`; they are left as they are.
+
 ### Docker
 
 ```bash

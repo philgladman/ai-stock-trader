@@ -346,6 +346,127 @@ def cmd_prepare_phase2(args: argparse.Namespace) -> int:
     return 1 if report["blockers"] else 0
 
 
+def _backup_root(args: argparse.Namespace) -> Path:
+    if args.root is not None:
+        return Path(args.root)
+    from trader.prereg import repo_root
+
+    return repo_root() or Path.cwd()
+
+
+def cmd_backup(args: argparse.Namespace) -> int:
+    from trader import backup
+
+    try:
+        if args.backup_action == "verify":
+            manifest = backup.verify_snapshot(args.archive, args.manifest)
+            totals = manifest["totals"]
+            print(
+                f"OK {args.archive}: {totals['files']} files, "
+                f"{totals['trial_ledger_lines']} trial lines, "
+                f"{totals['holdout_log_lines']} holdout-log lines"
+            )
+            return 0
+        if args.backup_action == "restore":
+            written = backup.restore_snapshot(args.archive, args.to, args.manifest)
+            print(f"Restored {len(written)} files to {args.to}")
+            return 0
+        if args.backup_action == "list-remote":
+            dest, _ = backup.drive_destination(args.remote, args.drive_path, args.folder_id)
+            for name in backup.list_remote(
+                remote=args.remote, drive_path=args.drive_path, folder_id=args.folder_id
+            ):
+                print(name)
+            print(f"# {dest}", file=sys.stderr)
+            return 0
+        root = _backup_root(args)
+        snap = backup.create_snapshot(root, Path(args.out), label=args.label)
+        backup.verify_snapshot(snap.archive, snap.manifest_path)
+        m = snap.manifest
+        print(f"Snapshot {snap.name}")
+        print(f"  archive:  {snap.archive} (sha256 {m['archive']['sha256']})")
+        print(f"  manifest: {snap.manifest_path}")
+        print(
+            f"  files: {m['totals']['files']}, trial lines: {m['totals']['trial_ledger_lines']}, "
+            f"holdout-log lines: {m['totals']['holdout_log_lines']}"
+        )
+        if m["missing"]:
+            print(f"  not present (recorded as missing): {', '.join(m['missing'])}")
+        if args.upload:
+            dest = backup.upload_snapshot(
+                snap.archive,
+                snap.manifest_path,
+                remote=args.remote,
+                drive_path=args.drive_path,
+                folder_id=args.folder_id,
+            )
+            print(f"  uploaded and verified in {dest}")
+        return 0
+    except backup.BackupError as exc:
+        print(f"backup failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def _add_backup_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    bp = sub.add_parser(
+        "backup",
+        help="snapshot the trial/holdout ledgers and MLflow store for Google Drive",
+        description=(
+            "Snapshot ledgers/trials.jsonl, ledgers/holdout_log.jsonl, mlruns/ and the "
+            "committed trial ledger into a timestamped archive with a SHA-256 manifest. "
+            "Never overwrites an earlier snapshot."
+        ),
+    )
+    actions = bp.add_subparsers(dest="backup_action", required=True)
+
+    def drive_opts(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument(
+            "--remote", help="rclone remote name (env TRADER_BACKUP_RCLONE_REMOTE, default gdrive)"
+        )
+        sp.add_argument(
+            "--drive-path",
+            help="folder under the remote (env TRADER_BACKUP_DRIVE_PATH, default ai-stock-trader/backups)",
+        )
+        sp.add_argument(
+            "--folder-id",
+            help="Drive folder id, overrides --drive-path (env TRADER_BACKUP_DRIVE_FOLDER_ID)",
+        )
+
+    sp = actions.add_parser("create", help="write a new snapshot (optionally upload it)")
+    sp.add_argument(
+        "--root", type=Path, help="repo root holding ledgers/ and mlruns/ (default: this checkout)"
+    )
+    sp.add_argument(
+        "--out",
+        type=Path,
+        default=Path("backups"),
+        help="local snapshot directory (default backups/)",
+    )
+    sp.add_argument("--label", help="optional letters/digits suffix for the snapshot name")
+    sp.add_argument(
+        "--upload", action="store_true", help="upload to Google Drive with rclone and verify"
+    )
+    drive_opts(sp)
+    sp.set_defaults(func=cmd_backup)
+
+    sp = actions.add_parser("verify", help="check a snapshot archive against its manifest")
+    sp.add_argument("archive", type=Path)
+    sp.add_argument(
+        "--manifest", type=Path, help="sidecar manifest (default: alongside the archive)"
+    )
+    sp.set_defaults(func=cmd_backup)
+
+    sp = actions.add_parser("restore", help="verify and extract a snapshot into a new directory")
+    sp.add_argument("archive", type=Path)
+    sp.add_argument("--to", type=Path, required=True, help="new directory to extract into")
+    sp.add_argument("--manifest", type=Path)
+    sp.set_defaults(func=cmd_backup)
+
+    sp = actions.add_parser("list-remote", help="list snapshots in the Drive backup folder")
+    drive_opts(sp)
+    sp.set_defaults(func=cmd_backup)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="trader", description=(__doc__ or "trader").splitlines()[0])
     p.add_argument("-v", "--verbose", action="store_true")
@@ -421,6 +542,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp.add_argument("--json", action="store_true", help="print a strict JSON report")
     sp.set_defaults(func=cmd_prepare_phase2)
+    _add_backup_parser(sub)
     return p
 
 
