@@ -17,6 +17,7 @@ src/trader/
   dataset.py         features + labels + bars for one ticker
   backtest/          ledger.py (one continuous OOS ledger, random portfolios), engine.py (per-window fills), costs.py, metrics.py (incl. PSR / deflated Sharpe)
   evaluate.py        exploratory walk-forward, development training + model card
+  panel/             Phase 2 cross-sectional runner (exploratory library): spec.py, bundle.py, signals.py, portfolio.py, runner.py
   trials.py          fixed trial ledger and DSR trial counts
   holdout_guard.py   one-shot claim and result tracking for a future frozen runner
   preflight.py       offline Phase 2 development data coverage checks
@@ -60,6 +61,17 @@ pytest && ruff check . && ruff format --check . && mypy
 ```
 
 `trader evaluate --phase2`, `trader holdout` (including `--force`), and `trader train --include-holdout` refuse before loading config or data because the frozen Phase 2 runner is unavailable. The ordinary commands above remain exploratory.
+
+### Phase 2 panel runner (exploratory)
+
+``trader.panel.run_phase2_panel(bundle_dir)`` runs the locked Phase 2 mechanics from ``prereg/phase2.yaml`` on a bundle published by ``trader prepare-phase2``. It is a library call with no CLI subcommand, and every report says ``registered: false``.
+
+- **Inputs:** Checks the SHA-256 of every bundle file and the bundle id, reads only sessions before the holdout start, and stitches each security from its dated Yahoo symbols onto the NYSE session grid without forward-filling.
+- **Signal:** Builds the 18 default features, with the 14 stock-level ones ranked across each date's eligible members and the 4 market-level ones used raw. The label is the cross-sectional uniform rank of the 20-session open-to-open return. One HistGradientBoosting regressor (repo defaults) is refit at the first rebalance of each year on all earlier rows, purged by label end and embargoed by 21 sessions.
+- **Portfolio:** On each 20-session rebalance, takes the top 50 eligible names (point-in-time member, a bar on the decision date, 252 bars of history, raw close of at least $5, 60-bar median dollar volume of at least $10M). A pick with no bar on the entry session is replaced by the next-ranked name. One ledger trades raw prices with splits and reinvested dividends, charges 10 bps per side, and accrues DTB3 on idle cash. An exit with no bar is carried to the next open. A position whose bars end is liquidated at its last close, and a report-only run takes the 30% delisting haircut on those proceeds. A second report-only run charges 20 bps per side.
+- **Comparisons:** SPY (and RSP when the bundle has it) are bought and held on the same sessions through the same ledger. The report also gives all-cash and 1,000 matched random portfolios (same dates, holding periods, names held and turnover, drawn from each date's eligible pool). The headline DSR is the exploratory all-trials DSR. The gate preview is informational only.
+
+It never reads the holdout, never appends a trial and never logs to MLflow. Registered scoring stays locked until the candidate's config and code hashes are pinned and durable ledger backups are confirmed.
 
 Optional: `pre-commit install` runs the hygiene hooks, gitleaks (on staged changes), ruff and mypy on every commit (`pre-commit run --all-files` to check everything; `pre-commit run gitleaks-history --hook-stage manual --all-files` scans the whole git history). Secret rules are gitleaks' defaults plus Alpaca key IDs and secrets (`.gitleaks.toml`).
 
