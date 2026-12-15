@@ -102,7 +102,7 @@ Generated data (`data/`), results (`artifacts/`) and the MLflow store (`mlruns/`
 
 ### Data cache
 
-`trader download` writes one Parquet file per ticker to `data/raw/<source>/1d/<TICKER>.parquet` (for example `data/raw/yahoo/1d/AAPL.parquet`). Each file carries metadata in its Parquet schema: source, interval, adjusted, download time (UTC), the requested start and end, row count, first and last date, a content hash, the quality report and the package version. `trader download` prints it with a one-line quality summary per ticker. Files from the old flat layout (`data/raw/AAPL.parquet`) are ignored; run `trader download` once.
+`trader download` writes one Parquet file per ticker to `data/raw/<source>/1d/<TICKER>.parquet` (for example `data/raw/yahoo/1d/AAPL.parquet`). Each file carries metadata in its Parquet schema: source, interval, adjusted, download time (UTC), the requested start and end, row count, first and last date, a content hash, the quality report and the package version. Series assembled for a Phase 2 bundle also record `origin` (`yahoo`, `yahoo_successor` for a Yahoo series that serves a renamed company's history, or `sp500_data` for the private dataset), an optional `origin_detail` and any declared `adjustments` (see "Phase 2 overrides"); `source` stays `yahoo` for all of them because they share the Yahoo cache schema. Ordinary `trader download` runs record `origin: yahoo`. `trader download` prints it with a one-line quality summary per ticker. Files from the old flat layout (`data/raw/AAPL.parquet`) are ignored; run `trader download` once.
 
 **Range-checked cache.** Every load checks the requested range. With `data.start` or `data.end`, the relevant dated boundary must have prices. An end-only finite `data.period` counts back from that end. With an open end, an offline cache can be stale with a warning. Online updates re-fetch the last few sessions and only merge when the overlap and execution basis agree. With a research cutoff, the requested start stays unchanged and the latest session and vendor request end are capped before the holdout.
 
@@ -145,14 +145,17 @@ trader prepare-phase2 --universe universe.json --source-cache data/raw \
 - `membership` and `yahoo_symbols`: two sections. Each declares `source`, a `version` or `reference` (at least one), `coverage_start`, `coverage_end`, and `intervals`.
 - `intervals`: membership rows carry `security_id`, `start` and `end`; `yahoo_symbols` rows also carry `symbol`. Dates are `YYYY-MM-DD`, starts are inclusive and ends exclusive, and a null `end` means the section's `coverage_end`. Use stable security IDs across ticker renames, and keep intervals for one security from overlapping.
 - Coverage: membership must be declared from the price-window start (2011-12-05) through a date after the development OOS end (2025-11-03); Yahoo symbols through a date after the last pre-holdout session. Neither may extend past the holdout start (2025-12-04).
+- **Symbol-interval widening.** A symbol interval may start *earlier* than its membership interval (to supply warm-up history, for example from the first usable bar 252 sessions before a company joins the index), but never *later*. A symbol that starts after its membership does is a blocker, `symbol_interval_starts_late`.
 
 **`trader preflight-phase2`** (`--universe`, optional `--cache-dir`, default `data/raw`, optional `--json`) reads only rows before 2025-12-04 and checks:
 
 - the manifest itself, including declared coverage and overlapping intervals;
-- that every member has a Yahoo symbol on each active development session, and that no development session is without a member;
+- that no symbol interval starts after its membership (see widening above), that every member has a Yahoo symbol on each active development session, and that no development session is without a member;
 - each mapped member's Yahoo cache under `<cache-dir>/yahoo/1d/`, which must be a valid Yahoo daily file with raw execution prices and corporate actions;
 - `SPY` (priced at both development OOS boundaries), `RSP`, `^VIX` (its as-of context features on development decisions) and a genuine FRED `DTB3` cache at `<cache-dir>/fred/DTB3.parquet` covering development accrual;
 - that at least 50 mapped members have usable prices on every 20-session rebalance date.
+
+It also reports non-blocking diagnostics per inspected series: `multi_month_gap` (two usable bars at least 60 calendar days apart) and `unadjusted_reverse_split` (a recorded split below 1 that the adjusted close ignores, or a rise of at least 3x across a multi-month gap with no split on record; FTR's 2018-03-01 print is an example). Each symbol's `origin`, `origin_detail` and `adjustments` from its cache metadata appear under `coverage.symbols`; an unknown `origin` value blocks that series.
 
 Problems are reported as blockers or diagnostics. The status is `passed` (exit 0) or `blocked` (exit 1). A pass covers these local checks only: declared provenance does not certify point-in-time membership or historical vendor vintages, the member count is an upper bound rather than an eligibility check, and a pass does not freeze a candidate.
 
@@ -161,9 +164,23 @@ Problems are reported as blockers or diagnostics. The status is `passed` (exit 0
 - `universe.json`: the manifest bytes, unchanged;
 - `raw/`: the bounded Yahoo and FRED Parquet files, in the same layout as the cache;
 - `preflight.json`: the staged preflight report;
-- `bundle.json`: the Yahoo reference, hashes, fingerprints, per-file SHA-256 checksums, and a `bundle_id` over those fields.
+- `bundle.json`: the Yahoo reference, hashes, fingerprints, per-file SHA-256 checksums, `series_provenance` (each staged series' origin, origin detail and applied adjustments), `omitted_symbols`, and a `bundle_id` over those fields.
+
+**Omitted symbols.** Only symbols that preflight inspected are staged. Every other symbol the universe declares is named in the report's diagnostics and in `bundle.json`: `omitted_not_development_member` (it has pre-holdout bars, but its security is not a member during the development window, as with SNDK, which joined the index on 2025-11-28) or `omitted_no_precut_bars` (the source cache has no usable bars from the price start up to the holdout cut).
 
 `--output` must be a new directory under an existing parent, separate from the source cache and from the shared `data/raw` tree, which is never modified. `--yahoo-reference` must be credential-free text identifying the supplied Yahoo acquisition. The status is `prepared` (exit 0, printing the bundle ID) or `blocked` (exit 1, and nothing is published). A bundle records reproducible local inputs; it does not independently verify universe provenance or price identity.
+
+### Phase 2 overrides
+
+Hand decisions that change what a Phase 2 bundle contains live in one reviewed file, `configs/phase2_overrides.yaml`, parsed and validated by `trader.data.overrides` (unknown keys, duplicates, overlaps and entries without a reason of at least 10 characters are rejected). The module only applies declarations; it reads no market data and never touches the network. Sections:
+
+- `adjustment_overrides`: scale one symbol's *adjusted* OHLC strictly before an `event` date by `scale_before`. Raw prices, dividends, splits and volume are untouched. An optional `expected_event_return` and `tolerance` make the override fail loudly if the event-day adjusted return does not land on the reference. Each applied override is written to the series' cache metadata (`adjustments`, with the event-day return before and after) and carried into `bundle.json`. Example: DHR 2016-07-05, where Yahoo double-adjusts the Fortive spin-off (+61% adjusted return); scaling the earlier adjusted OHLC by about 1.5755 gives the CRSP +2.33%.
+- `membership_exclusions`: `[start, end)` stretches dropped from a group's membership because no usable prices exist (old AGN through 2015-03-16, old JCI through 2016-09-02).
+- `symbol_aliases` and `alias_rejections`: reviewed edits to the dataset's rename table (old ticker to the Yahoo ticker that serves its history, such as EQR to VMRK and FI to FISV).
+- `symbol_routes`: a reused ticker whose early stretch belongs to another security (IR before 2020-03-02 is Trane, TT).
+- `dataset_series_ids`: the security id for a private-dataset series whose label collides with a live Yahoo symbol (HWM becomes HWM-DS).
+
+The assembly step that reads the private `sp500-data` dataset is not in the repository (the dataset has no licence and stays private). It takes every decision above from this file through `apply_adjustment_overrides`, `exclude_membership`, `resolve_aliases`, `route_interval` and `dataset_security_id`, tags each series with its `origin`, and refuses to finish if a membership stretch inside the development window has no usable prices and no declared exclusion. Rebuild a bundle into a new directory with `trader prepare-phase2`; never edit or delete an earlier one.
 
 ### Experiment tracking (MLflow)
 
