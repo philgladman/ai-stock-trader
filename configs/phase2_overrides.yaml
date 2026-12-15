@@ -1,0 +1,102 @@
+# Declared overrides for assembling a Phase 2 bundle (see README "Phase 2 overrides").
+# Parsed and validated by trader.data.overrides; every entry needs a reason.
+# Dates are YYYY-MM-DD. Membership exclusions are [start, end): end is the first date the
+# group is priced again. Adjustment overrides touch adjusted OHLC only.
+schema_version: 1
+
+adjustment_overrides:
+  - symbol: DHR
+    event: 2016-07-05
+    # Exact value used for the 2026-12-14 dev bundle (about 1.5755), so a rebuild is bit-identical.
+    scale_before: 1.5755376489744208
+    expected_event_return: 0.0233
+    tolerance: 0.0002
+    reason: >-
+      Yahoo books the 2016-07-05 Fortive spin-off as a 1.319 split and a 27.70 dividend,
+      double-adjusting history before it (+61% adjusted return that day, raw -21%). The
+      adjusted OHLC before the event is scaled so the event-day adjusted return matches
+      the CRSP return of +2.33% (sp500-data label DHR-202212). Raw prices, dividends,
+      splits and volume are untouched.
+
+membership_exclusions:
+  - group: AGN
+    start: 2011-12-05
+    end: 2015-03-17
+    reason: >-
+      No usable bars for the old Allergan through 2015-03-16: the only source rows are
+      CRSP rows without open or volume. Accepted by the repo owner on
+      2026-12-14; the group is a member only from the first priced session.
+  - group: JCI
+    start: 2011-12-05
+    end: 2016-09-06
+    reason: >-
+      No usable bars for the old Johnson Controls through 2016-09-02 (CRSP rows without
+      open or volume; the Tyco merger created the new JCI, first priced 2016-09-06).
+      Accepted by the repo owner on 2026-12-14.
+
+symbol_aliases:
+  - symbol: FI
+    successor: FISV
+    reason: Fiserv's ticker changed from FISV to FI; Yahoo serves the full history under FISV.
+  - symbol: CCEP
+    successor: CCE
+    reason: >-
+      The overlapping labels for Coca-Cola Enterprises and Coca-Cola Europacific Partners
+      are unioned under the Yahoo series CCE.
+  - symbol: EQR
+    successor: VMRK
+    reason: >-
+      Yahoo serves the Equity Residential price history under VMRK (price level equals the
+      dataset's EQR label, ratio 1.00; Yahoo's own EQR and AVB return nothing).
+
+alias_rejections:
+  - symbol: BHI
+    reason: >-
+      Dropped from the successor-ticker table in the 2026-12-14 hand review of the
+      dataset's rename list: the successor ticker was judged not to continue this
+      label's series. The per-name evidence was not recorded.
+  - symbol: KFT
+    reason: >-
+      Dropped from the successor-ticker table in the 2026-12-14 hand review of the
+      dataset's rename list: the successor ticker was judged not to continue this
+      label's series. The per-name evidence was not recorded.
+  - symbol: SATS
+    reason: >-
+      Dropped from the successor-ticker table in the 2026-12-14 hand review of the
+      dataset's rename list: the successor ticker was judged not to continue this
+      label's series. The per-name evidence was not recorded.
+  - symbol: ARNC
+    reason: >-
+      Dropped from the successor-ticker table in the 2026-12-14 hand review of the
+      dataset's rename list: the successor ticker was judged not to continue this
+      label's series. The per-name evidence was not recorded.
+  - symbol: BHGE
+    reason: >-
+      Dropped from the successor-ticker table in the 2026-12-14 hand review of the
+      dataset's rename list: the successor ticker was judged not to continue this
+      label's series. The per-name evidence was not recorded.
+  - symbol: FB
+    reason: >-
+      Dropped from the successor-ticker table in the 2026-12-14 hand review of the
+      dataset's rename list: the successor ticker was judged not to continue this
+      label's series. The per-name evidence was not recorded.
+  - symbol: PX-201810
+    reason: >-
+      Dropped from the successor-ticker table in the 2026-12-14 hand review of the
+      dataset's rename list: the successor ticker was judged not to continue this
+      label's series. The per-name evidence was not recorded.
+
+symbol_routes:
+  - symbol: IR
+    before: 2020-03-02
+    group: TT
+    reason: >-
+      Before 2020-03-02 the ticker IR is the old Ingersoll-Rand plc, which became Trane
+      Technologies (TT). IR was then reused by the former Gardner Denver company.
+
+dataset_series_ids:
+  - label: HWM
+    security_id: HWM-DS
+    reason: >-
+      The dataset's HWM label before 2016-11-01 is Alcoa/Arconic, a different price history
+      from Yahoo's live HWM (Howmet), so it needs its own security id.

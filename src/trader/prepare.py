@@ -15,8 +15,8 @@ import pandas as pd
 from trader.data.calendar import local_session_dates
 from trader.data.rates import DTB3, fred_cache_path, read_rate, write_rate
 from trader.data.store import cache_path, read_bars, write_bars
-from trader.data.universe import parse_manifest
-from trader.preflight import normalize_development_bars, run_preflight
+from trader.data.universe import UniverseManifest, parse_manifest
+from trader.preflight import Issue, normalize_development_bars, run_preflight
 from trader.prereg import repo_root
 from trader.redact import redact_text
 
@@ -112,11 +112,14 @@ def _price_slice[FrameT: (pd.DataFrame, pd.Series)](data: FrameT, start: date, c
     return data.loc[(dates >= pd.Timestamp(start)) & (dates < pd.Timestamp(cut))]
 
 
-def _stage_inputs(source: Path, dest: Path, report: dict[str, Any]) -> list[Path]:
+def _stage_inputs(
+    source: Path, dest: Path, report: dict[str, Any]
+) -> tuple[list[Path], dict[str, dict[str, Any]]]:
     window = report["window"]
     cut = date.fromisoformat(window["cut_before"])
     start = date.fromisoformat(window["price_start"])
     files: list[Path] = []
+    provenance: dict[str, dict[str, Any]] = {}
     for key in sorted(report["input_fingerprints"]):
         if not key.startswith("yahoo:"):
             continue
@@ -133,8 +136,18 @@ def _stage_inputs(source: Path, dest: Path, report: dict[str, Any]) -> list[Path
             requested_end=_requested_date(fetched.meta, "requested_end"),
             quality=quality,
             downloaded_at=downloaded_at,
+            origin=fetched.meta.get("origin"),
+            origin_detail=fetched.meta.get("origin_detail"),
+            adjustments=fetched.meta.get("adjustments"),
         )
         files.append(path)
+        series = {
+            key: fetched.meta[key]
+            for key in ("origin", "origin_detail", "adjustments")
+            if fetched.meta.get(key) is not None
+        }
+        if series:
+            provenance[symbol] = series
 
     if f"fred:{DTB3}" not in report["input_fingerprints"]:
         raise ValueError("source preflight did not verify FRED cash")
@@ -148,7 +161,53 @@ def _stage_inputs(source: Path, dest: Path, report: dict[str, Any]) -> list[Path
     path = fred_cache_path(dest)
     write_rate(path, _price_slice(rates, start, cut), "fred", downloaded_at=_fetched_at(meta))
     files.append(path)
-    return files
+    return files, provenance
+
+
+def _has_precut_bars(source: Path, symbol: str, start: date, cut: date) -> bool:
+    try:
+        frame = read_bars(cache_path(source, "yahoo", symbol), cut_before=cut).bars
+        close = _price_slice(frame, start, cut)["close"].to_numpy(dtype=float)
+    except (OSError, KeyError, ValueError, TypeError, NotImplementedError):
+        return False
+    return bool(((close > 0) & (close < float("inf"))).any())
+
+
+def _omitted_symbols(
+    universe: UniverseManifest, staged: set[str], source: Path, window: dict[str, Any]
+) -> list[Issue]:
+    """Name every declared symbol that preparation did not stage, with the reason."""
+    start = date.fromisoformat(window["price_start"])
+    cut = date.fromisoformat(window["cut_before"])
+    owners: dict[str, set[str]] = {}
+    for row in universe.yahoo_symbols.intervals:
+        owners.setdefault(row.symbol, set()).add(row.security_id)
+    omitted: list[Issue] = []
+    for symbol in sorted(owners.keys() - staged):
+        ids = ", ".join(sorted(owners[symbol]))
+        if _has_precut_bars(source, symbol, start, cut):
+            omitted.append(
+                {
+                    "code": "omitted_not_development_member",
+                    "message": (
+                        f"Symbol {symbol} ({ids}) has pre-holdout bars but its security is not a "
+                        f"member in the development window, so it is not in the bundle."
+                    ),
+                    "symbol": symbol,
+                }
+            )
+        else:
+            omitted.append(
+                {
+                    "code": "omitted_no_precut_bars",
+                    "message": (
+                        f"Symbol {symbol} ({ids}) has no usable bars from {start} up to the "
+                        f"holdout cut {cut} in the source cache, so it is not in the bundle."
+                    ),
+                    "symbol": symbol,
+                }
+            )
+    return omitted
 
 
 def _json_bytes(value: object) -> bytes:
@@ -227,7 +286,7 @@ def prepare_phase2(
                 )
 
             try:
-                files = _stage_inputs(source, stage / RAW_DIR, checked)
+                files, provenance = _stage_inputs(source, stage / RAW_DIR, checked)
             except (OSError, AttributeError, KeyError, ValueError, TypeError, NotImplementedError):
                 raise PrepareError(
                     "staging_failed",
@@ -248,6 +307,17 @@ def prepare_phase2(
                 raise PrepareError(
                     "fingerprint_mismatch", "The staged manifest changed during preparation."
                 )
+            omitted = _omitted_symbols(
+                parse_manifest(payload),
+                {
+                    key.removeprefix("yahoo:")
+                    for key in checked["input_fingerprints"]
+                    if key.startswith("yahoo:")
+                },
+                source,
+                checked["window"],
+            )
+            report["diagnostics"] = [*checked["diagnostics"], *omitted]
             identity = {
                 "schema_version": 1,
                 "yahoo_reference": reference,
@@ -256,6 +326,10 @@ def prepare_phase2(
                 "window": checked["window"],
                 "input_fingerprints": checked["input_fingerprints"],
                 "source_diagnostics": checked["diagnostics"],
+                "series_provenance": dict(sorted(provenance.items())),
+                "omitted_symbols": [
+                    {"symbol": item["symbol"], "code": item["code"]} for item in omitted
+                ],
                 "files": file_hashes,
             }
             bundle_id = hashlib.sha256(_json_bytes(identity)).hexdigest()

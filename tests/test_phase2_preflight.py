@@ -45,7 +45,7 @@ class Inputs:
     def write_manifest(self):
         self.path.write_text(json.dumps(self.manifest))
 
-    def write_prices(self, symbol, *, raw=True, source="yahoo", index=None, frame=None):
+    def write_prices(self, symbol, *, raw=True, source="yahoo", index=None, frame=None, **meta):
         idx = self.index if index is None else index
         if frame is None:
             px = np.linspace(100.0, 110.0, len(idx))
@@ -65,7 +65,7 @@ class Inputs:
                 frame["dividend"] = 0.0
                 frame["split"] = 1.0
         path = cache_path(self.cache, "yahoo", symbol)
-        write_bars(path, frame, symbol, source, requested_start=idx[0])
+        write_bars(path, frame, symbol, source, requested_start=idx[0], **meta)
         return frame
 
     def write_cash(self, *, source="fred", series="DTB3", index=None):
@@ -136,7 +136,7 @@ def test_complete_synthetic_development_inputs_pass_preflight(inputs):
         ("mapping_overlap", "overlapping_intervals"),
         ("concurrent_symbol_reuse", "cache_collision"),
         ("historical_symbol_reuse", "cache_collision"),
-        ("mapping_hole", "missing_mapping"),
+        ("mapping_hole", "symbol_interval_starts_late"),
         ("cache_alias", "cache_collision"),
         ("unattested_dates", "declaration_coverage"),
     ],
@@ -627,3 +627,189 @@ def test_prepare_cli_uses_strict_json_and_exit_codes(inputs, tmp_path, capsys):
     with pytest.raises(SystemExit) as error:
         cli.main(["prepare-phase2"])
     assert error.value.code == 2
+
+
+# ---------------------------------------------------------------- provenance, widening, diagnostics
+
+
+def diagnostics_for(report, code):
+    return [item for item in report["diagnostics"] if item["code"] == code]
+
+
+def bar_frame(idx, jump_at=None, ratio=15.0, *, recorded=True, adjusted=False):
+    """Flat-ish OHLCV with raw prices jumping by ``ratio`` at position ``jump_at``."""
+    px = np.linspace(100.0, 110.0, len(idx))
+    frame = pd.DataFrame(
+        {
+            "open": px,
+            "high": px + 1.0,
+            "low": px - 1.0,
+            "close": px + 0.25,
+            "volume": 250_000.0 + np.arange(len(idx)),
+        },
+        index=idx,
+    )
+    for column in ("open", "high", "low", "close"):
+        frame[f"raw_{column}"] = frame[column]
+    frame["dividend"] = 0.0
+    frame["split"] = 1.0
+    if jump_at is not None:
+        later = idx[jump_at:]
+        for column in ("open", "high", "low", "close"):
+            frame.loc[later, f"raw_{column}"] *= ratio
+            if not adjusted:
+                frame.loc[later, column] *= ratio
+        if recorded:
+            frame.loc[idx[jump_at], "split"] = 1.0 / ratio
+    return frame
+
+
+def test_origin_and_adjustments_reach_preflight_and_the_bundle(inputs, tmp_path):
+    record = {"kind": "scale_adjusted_before", "event": "2016-07-05", "scale_before": 1.5}
+    inputs.write_prices("TSTA", origin="yahoo_successor", origin_detail="was OLDA")
+    inputs.write_prices("TSTB", origin="sp500_data", adjustments=[record])
+    inputs.write_manifest()
+    report = inputs.run()
+    checks = report["coverage"]["symbols"]
+    assert checks["TSTA"]["origin"] == "yahoo_successor"
+    assert checks["TSTA"]["origin_detail"] == "was OLDA"
+    assert checks["TSTB"]["origin"] == "sp500_data" and checks["TSTB"]["adjustments"] == [record]
+    assert "origin" not in checks["SPY"]
+
+    out = tmp_path / "prepared"
+    prepared = prepare.prepare_phase2(inputs.path, inputs.cache, out, YAHOO_REFERENCE)
+    assert prepared["status"] == "prepared"
+    identity = json.loads((out / "bundle.json").read_text())
+    assert identity["series_provenance"] == {
+        "TSTA": {"origin": "yahoo_successor", "origin_detail": "was OLDA"},
+        "TSTB": {"origin": "sp500_data", "adjustments": [record]},
+    }
+    staged = read_bars(cache_path(out / "raw", "yahoo", "TSTB")).meta
+    assert staged["origin"] == "sp500_data" and staged["adjustments"] == [record]
+    saved = json.loads((out / "preflight.json").read_text())
+    assert prepare.run_preflight(out / "universe.json", out / "raw") == saved
+
+
+def test_an_unknown_origin_blocks_the_series(inputs):
+    import pyarrow.parquet as pq
+
+    path = cache_path(inputs.cache, "yahoo", "TSTA")
+    table = pq.read_table(path)
+    meta = json.loads(table.schema.metadata[b"trader"])
+    meta["origin"] = "somewhere-else"
+    pq.write_table(table.replace_schema_metadata({b"trader": json.dumps(meta).encode()}), path)
+    report = inputs.run()
+    assert report["status"] == "blocked"
+    assert any(
+        item["code"] == "invalid_cache" and item.get("symbol") == "TSTA"
+        for item in report["blockers"]
+    )
+
+
+def test_symbol_interval_may_start_before_membership_but_never_after(inputs):
+    members = inputs.manifest["membership"]["intervals"]
+    symbols = inputs.manifest["yahoo_symbols"]["intervals"]
+    late_member = date(2016, 6, 1)
+    members[1]["start"] = late_member.isoformat()
+    report = inputs.run()  # asset-b's symbol starts 2016-01-04, before its membership: allowed
+    assert report["status"] == "passed" and not report["blockers"]
+
+    symbols[1]["start"] = date(2016, 9, 1).isoformat()  # now after membership starts
+    blocked = inputs.run()
+    assert blocked["status"] == "blocked"
+    late = [i for i in blocked["blockers"] if i["code"] == "symbol_interval_starts_late"]
+    assert [i["security_id"] for i in late] == ["asset-b"]
+    assert "never later" in late[0]["message"] and "2016-09-01" in late[0]["message"]
+    assert "missing_mapping" not in issue_codes(blocked)
+
+
+def test_a_symbol_starting_after_membership_ended_is_not_a_late_start(inputs):
+    # Membership that ends before the symbol begins is a plain missing mapping, not a late start.
+    inputs.manifest["membership"]["intervals"][1]["end"] = date(2016, 3, 1).isoformat()
+    inputs.manifest["yahoo_symbols"]["intervals"][1]["start"] = date(2016, 6, 1).isoformat()
+    blocked = inputs.run()
+    assert "symbol_interval_starts_late" not in issue_codes(blocked)
+    assert "missing_mapping" in issue_codes(blocked)
+
+
+def test_prepare_names_symbols_it_leaves_out_of_the_bundle(inputs, tmp_path):
+    after_dev = date(2018, 1, 2)
+    inputs.manifest["membership"]["intervals"] += [
+        interval("asset-c", after_dev),
+        interval("asset-d", after_dev),
+    ]
+    inputs.manifest["yahoo_symbols"]["intervals"] += [
+        interval("asset-c", after_dev, symbol="TSTC"),
+        interval("asset-d", after_dev, symbol="TSTD"),
+    ]
+    inputs.write_prices("TSTC")  # has pre-cut bars but joins after the development window
+    # TSTD has no cache file at all (no pre-cut bars)
+    inputs.write_manifest()
+    out = tmp_path / "prepared"
+    report = prepare.prepare_phase2(inputs.path, inputs.cache, out, YAHOO_REFERENCE)
+    assert report["status"] == "prepared" and report["blockers"] == []
+    omitted = {
+        item["symbol"]: item["code"]
+        for item in report["diagnostics"]
+        if item["code"].startswith("omitted_")
+    }
+    assert omitted == {
+        "TSTC": "omitted_not_development_member",
+        "TSTD": "omitted_no_precut_bars",
+    }
+    tstd = next(i for i in report["diagnostics"] if i.get("symbol") == "TSTD")
+    assert "asset-d" in tstd["message"] and "no usable bars" in tstd["message"]
+    identity = json.loads((out / "bundle.json").read_text())
+    assert identity["omitted_symbols"] == [
+        {"symbol": "TSTC", "code": "omitted_not_development_member"},
+        {"symbol": "TSTD", "code": "omitted_no_precut_bars"},
+    ]
+    assert not cache_path(out / "raw", "yahoo", "TSTC").exists()
+
+
+def test_a_bundle_with_every_symbol_staged_reports_no_omissions(inputs, tmp_path):
+    inputs.write_manifest()
+    report = prepare.prepare_phase2(inputs.path, inputs.cache, tmp_path / "ok", YAHOO_REFERENCE)
+    assert report["status"] == "prepared"
+    assert not [i for i in report["diagnostics"] if i["code"].startswith("omitted_")]
+    assert json.loads((tmp_path / "ok" / "bundle.json").read_text())["omitted_symbols"] == []
+
+
+def test_multi_month_gaps_are_reported_once_per_symbol(inputs):
+    idx = inputs.index
+    kept = idx[(idx < pd.Timestamp("2016-03-01")) | (idx >= pd.Timestamp("2016-06-01"))]
+    inputs.write_prices("TSTA", index=kept)
+    report = inputs.run()
+    assert report["status"] == "passed"
+    found = diagnostics_for(report, "multi_month_gap")
+    assert [item["symbol"] for item in found] == ["TSTA"]
+    before = kept[kept < pd.Timestamp("2016-03-01")][-1]
+    after = kept[kept >= pd.Timestamp("2016-06-01")][0]
+    assert f"2016-02-29 to {after.date()} ({(after - before).days} days)" in found[0]["message"]
+    assert "Gaps of at least 60 calendar days between usable bars (1)" in found[0]["message"]
+
+
+def test_short_holiday_gaps_are_not_reported(inputs):
+    assert not diagnostics_for(inputs.run(), "multi_month_gap")
+
+
+def test_reverse_splits_missing_from_adjusted_prices_are_reported(inputs):
+    idx = inputs.index
+    inputs.write_prices("TSTA", frame=bar_frame(idx, 200, recorded=True))  # recorded, not applied
+    after_gap = idx.delete(range(150, 200))  # 50 missing sessions, about ten weeks
+    inputs.write_prices("TSTB", frame=bar_frame(after_gap, 150, recorded=False))  # not recorded
+    inputs.write_prices("SPY", frame=bar_frame(idx, 200, recorded=True, adjusted=True))
+    report = inputs.run()
+    assert report["status"] == "passed"
+    found = {i["symbol"]: i["message"] for i in diagnostics_for(report, "unadjusted_reverse_split")}
+    assert set(found) == {"TSTA", "TSTB"}  # SPY is a correctly adjusted reverse split
+    assert "recorded but not applied" in found["TSTA"] and "x15.00" in found["TSTA"]
+    assert "no split recorded, after a gap" in found["TSTB"] and "x15.00" in found["TSTB"]
+
+
+def test_ordinary_large_moves_are_not_reverse_splits(inputs):
+    idx = inputs.index
+    inputs.write_prices("TSTA", frame=bar_frame(idx, 200, ratio=1.8, recorded=False))
+    # A big one-day jump with no gap and no split on record is the quality report's job.
+    inputs.write_prices("TSTB", frame=bar_frame(idx, 200, ratio=15.0, recorded=False))
+    assert not diagnostics_for(inputs.run(), "unadjusted_reverse_split")

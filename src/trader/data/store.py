@@ -8,7 +8,10 @@ Layout::
 Each cache file carries schema metadata under the ``trader`` key: source,
 ticker, interval, ``downloaded_at`` (UTC ISO-8601), the requested range, whether
 prices are adjusted, row count, first/last date, a content hash and the quality
-report. The working copy is replaced on refresh, but the old and new versions
+report. A series assembled for a Phase 2 bundle may also record where it came
+from (``origin``: Yahoo, a Yahoo successor ticker or the private sp500-data
+dataset, plus a free-text ``origin_detail``) and every declared per-security
+adjustment override applied to it (``adjustments``). The working copy is replaced on refresh, but the old and new versions
 are both kept as immutable, content-addressed objects (``trader.data.snapshots``),
 so a refresh never destroys the data an earlier run used.
 
@@ -25,7 +28,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -138,6 +141,10 @@ def _price_rows(bars: pd.DataFrame) -> pd.Series:
 # consolidated volume, history from 2016), so its bars live under their own
 # alias and can never be mistaken for the Yahoo bars research uses (audit L7).
 SOURCE_DIRS = {"yahoo": "yahoo", "alpaca": "alpaca_iex"}
+# Where a cached series really came from. ``source`` stays "yahoo" for every series
+# that uses the Yahoo cache schema, so ``origin`` is what tells them apart.
+ORIGINS = ("yahoo", "yahoo_successor", "sp500_data")
+MAX_ORIGIN_DETAIL = 512
 
 
 def cache_path(cache_dir: Path, source: str, ticker: str) -> Path:
@@ -160,12 +167,22 @@ def write_bars(
     quality: QualityReport | None = None,
     snapshot_dir: Path | None = None,
     downloaded_at: datetime | None = None,
+    origin: str | None = None,
+    origin_detail: str | None = None,
+    adjustments: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Write the working copy at ``path``; with ``snapshot_dir`` keep every version.
 
     The previous working copy (if any) and the new frame are both stored as
     content-addressed objects before the working copy is replaced.
+
+    ``origin`` (one of ``ORIGINS``), ``origin_detail`` and ``adjustments`` are recorded in
+    the metadata only when given; they never enter the content hash.
     """
+    if origin is not None and origin not in ORIGINS:
+        raise ValueError(f"origin must be one of {ORIGINS}, not {origin!r}")
+    if origin_detail is not None and len(origin_detail) > MAX_ORIGIN_DETAIL:
+        raise ValueError("origin_detail is too long")
     meta: dict[str, Any] = {
         "ticker": ticker,
         "source": source,
@@ -182,6 +199,12 @@ def write_bars(
         "quality": quality.to_dict() if quality is not None else None,
         "trader_version": __version__,
     }
+    if origin is not None:
+        meta["origin"] = origin
+    if origin_detail is not None:
+        meta["origin_detail"] = origin_detail
+    if adjustments:
+        meta["adjustments"] = [dict(item) for item in adjustments]
     if snapshot_dir is not None:
         if path.exists():
             store_object(read_bars(path).bars, snapshot_dir)
@@ -529,6 +552,7 @@ def load_bars_report(
                 quality=q,
                 snapshot_dir=cfg.snapshot_dir,
                 downloaded_at=fetched_at,
+                origin="yahoo" if cfg.source == "yahoo" else None,
             )
         out[t] = bars
         report.quality[t] = q
