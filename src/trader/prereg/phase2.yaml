@@ -68,6 +68,10 @@ eligibility:
   min_history_sessions: 252
   min_price_usd: 5.0
   min_median_dollar_volume_60d_usd: 10000000
+  # Dollar volume here is dollars actually traded: raw close x real shares (the cache's
+  # split-adjusted volume divided by the later split ratios), not dividend-adjusted close.
+  # Same floor and window; the definition was made explicit by the 2026-12 design review
+  # (README, "Phase 2 design decisions"). Hash fields below stay TBD_AT_LOCK.
   bar_on_decision_date: true
 
 missing_sessions:

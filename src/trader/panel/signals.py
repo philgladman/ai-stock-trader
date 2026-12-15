@@ -9,8 +9,9 @@ used raw.
 
 Eligibility on decision date t (locked ``eligibility``): a point-in-time member, a bar
 on t, at least ``min_history`` bars up to t, raw close >= ``min_price``, and a 60-bar
-median dollar volume (adjusted close x split-adjusted volume, so splits cancel)
->= ``min_dollar_volume``. Everything uses bars dated t or earlier.
+median dollar volume of the dollars actually traded (see
+:func:`median_traded_dollar_volume`) >= ``min_dollar_volume``. Everything uses bars dated
+t or earlier.
 
 Refits are annual and expanding: the model for every rebalance in calendar year Y is
 fitted at the first rebalance p of Y on rows dated before ``p - embargo`` whose label
@@ -32,6 +33,7 @@ from sklearn.pipeline import Pipeline
 
 from trader.config import LabelConfig
 from trader.data.availability import same_session
+from trader.data.prices import later_split_factor
 from trader.features.build import build_features
 from trader.labels import forward_return, label_ends
 from trader.panel.bundle import PanelData
@@ -87,6 +89,24 @@ def _uniform_rank(frame: pd.DataFrame | pd.Series, by: Any) -> Any:
     return (grouped.rank(method="average") - 0.5) / grouped.transform("count")
 
 
+def median_traded_dollar_volume(bars: pd.DataFrame, trad: np.ndarray, window: int) -> np.ndarray:
+    """Rolling median, over the last ``window`` bars with a price, of dollars actually traded.
+
+    Dollars traded on a day are the raw (unadjusted) close times the shares that really
+    changed hands. The cache's volume is split-adjusted (a 4-for-1 split multiplies every
+    earlier day's volume by 4, as for Yahoo's ``Volume``) while ``raw_close`` is the price
+    that traded, so the real share count is the cached volume divided by the product of
+    the split ratios after that day. Dividend-adjusted prices are deliberately not used:
+    they understate older dollars by every dividend paid since, which matters for names
+    with large special dividends or spin-offs. The result is aligned to ``bars.index``
+    (NaN until ``window`` priced bars exist).
+    """
+    shares = bars["volume"].to_numpy(dtype=float) / later_split_factor(bars["split"]).to_numpy()
+    dollars = pd.Series(bars["raw_close"].to_numpy(dtype=float) * shares, index=bars.index)
+    median = dollars[trad].rolling(window).median()
+    return median.reindex(bars.index).to_numpy(dtype=float)
+
+
 def security_rows(
     security_id: str, bars: pd.DataFrame, member: np.ndarray, data: PanelData, spec: Phase2Spec
 ) -> pd.DataFrame:
@@ -98,9 +118,7 @@ def security_rows(
     fwd = np.array(forward_return(bars["open"], spec.horizon, trad), dtype=float)
     fwd[~trad] = np.nan
     ends = label_ends(bars, LabelConfig(horizon=spec.horizon))
-    native = bars.loc[trad]
-    dollar = (native["close"] * native["volume"]).rolling(spec.dollar_volume_window).median()
-    med_dv = dollar.reindex(bars.index).to_numpy(dtype=float)
+    med_dv = median_traded_dollar_volume(bars, trad, spec.dollar_volume_window)
     history = np.cumsum(trad)
     price = bars["raw_close"].to_numpy(dtype=float)
     with np.errstate(invalid="ignore"):
