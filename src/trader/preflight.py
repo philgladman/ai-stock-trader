@@ -19,7 +19,7 @@ from trader.data.prices import has_raw, tradable_mask
 from trader.data.quality import QualityReport, clean_bars
 from trader.data.rates import DTB3, cash_returns, fred_cache_path, read_rate
 from trader.data.snapshots import bars_hash
-from trader.data.store import INTERVAL, BarFile, cache_path, read_bars, validate_bars
+from trader.data.store import INTERVAL, ORIGINS, BarFile, cache_path, read_bars, validate_bars
 from trader.data.universe import (
     Declaration,
     MembershipInterval,
@@ -33,6 +33,17 @@ from trader.data.universe import (
 from trader.features.cross_asset import context_features
 from trader.prereg import Prereg, load_prereg
 from trader.redact import redact_text
+
+# A gap between two usable bars this long (calendar days, about two months) is reported.
+MULTI_MONTH_GAP_DAYS = 60
+# A rise of at least this ratio across a multi-month gap, with no split action and no
+# adjustment, is reported as a suspected unadjusted reverse split (a vendor that dropped the
+# split often also dropped the months around it). Other large jumps are the quality
+# report's ``jump`` flag.
+REVERSE_SPLIT_RATIO = 3.0
+# Adjusted over raw one-session return: about 1.0 means no split adjustment was applied.
+UNADJUSTED_TOLERANCE = 0.05
+MAX_LISTED = 3
 
 
 class Issue(TypedDict):
@@ -184,6 +195,49 @@ def _validate_declaration(
             )
 
 
+def _validate_symbol_starts(manifest: UniverseManifest, window: Window, findings: Findings) -> None:
+    """A symbol interval may start before its membership (warm-up history), never after.
+
+    A symbol that starts after a membership interval began leaves the first sessions of that
+    stretch without a price series, so it is rejected by name rather than as a missing mapping.
+    """
+    mapped = group_intervals(manifest.yahoo_symbols.intervals)
+    first_day = pd.Timestamp(window.start)
+    for security_id, rows in group_intervals(manifest.membership.intervals).items():
+        symbols = mapped.get(security_id)
+        if not symbols:
+            continue
+        for row in rows:
+            start = max(
+                pd.Timestamp(row.start), pd.Timestamp(manifest.membership.coverage_start), first_day
+            )
+            end = min(
+                pd.Timestamp(effective_end(row, manifest.membership)),
+                pd.Timestamp(window.dev_end) + pd.Timedelta(days=1),
+            )
+            if start >= end:
+                continue
+            if any(
+                pd.Timestamp(item.start) <= start
+                and start < pd.Timestamp(effective_end(item, manifest.yahoo_symbols))
+                for item in symbols
+            ):
+                continue
+            later = sorted(
+                pd.Timestamp(item.start)
+                for item in symbols
+                if start < pd.Timestamp(item.start) < end
+            )
+            if later:
+                findings.add(
+                    "symbol_interval_starts_late",
+                    f"A symbol interval starts {_day(later[0])}, after membership starts "
+                    f"{_day(start)}. A symbol interval may start earlier than its membership "
+                    "(to supply warm-up history) but never later.",
+                    security_id=security_id,
+                )
+
+
 def _validate_cache_keys(
     manifest: UniverseManifest, context: set[str], cache_dir: Path, findings: Findings
 ) -> None:
@@ -273,6 +327,86 @@ def normalize_development_bars(
     return frame, quality, fetched_at
 
 
+def _series_provenance(meta: dict[str, Any]) -> dict[str, Any]:
+    """The origin and adjustment records of a cache file, or ValueError if malformed."""
+    found: dict[str, Any] = {}
+    origin = meta.get("origin")
+    if origin is not None:
+        if origin not in ORIGINS:
+            raise ValueError("unknown series origin")
+        found["origin"] = origin
+    detail = meta.get("origin_detail")
+    if detail is not None:
+        if not isinstance(detail, str):
+            raise ValueError("invalid origin detail")
+        found["origin_detail"] = redact_text(detail)
+    adjustments = meta.get("adjustments")
+    if adjustments is not None:
+        if not isinstance(adjustments, list) or not all(isinstance(a, dict) for a in adjustments):
+            raise ValueError("invalid adjustment records")
+        found["adjustments"] = adjustments
+    return found
+
+
+def _series_diagnostics(
+    frame: pd.DataFrame,
+    usable: np.ndarray,
+    raw: bool,
+    symbol: str,
+    security_id: str | None,
+    findings: Findings,
+) -> None:
+    """Report multi-month gaps and unadjusted reverse splits (diagnostics only)."""
+    px = frame.loc[usable]
+    if len(px) < 2:
+        return
+    index = px.index
+    days = np.diff(index.to_numpy().astype("datetime64[D]")).astype(int)
+    gaps = np.flatnonzero(days >= MULTI_MONTH_GAP_DAYS)
+    if len(gaps):
+        listed = "; ".join(
+            f"{_day(index[i])} to {_day(index[i + 1])} ({int(days[i])} days)"
+            for i in gaps[:MAX_LISTED]
+        )
+        findings.add(
+            "multi_month_gap",
+            f"Gaps of at least {MULTI_MONTH_GAP_DAYS} calendar days between usable bars "
+            f"({len(gaps)}): {listed}.",
+            blocking=False,
+            security_id=security_id,
+            symbol=symbol,
+        )
+    if not raw:
+        return
+    close = px["close"].to_numpy(dtype=float)
+    traded = px["raw_close"].to_numpy(dtype=float)
+    split = px["split"].to_numpy(dtype=float)[1:]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        raw_ratio = traded[1:] / traded[:-1]
+        adjusted_over_raw = (close[1:] / close[:-1]) / raw_ratio
+    recorded = (split > 0) & (split < 1) & (raw_ratio > 1) & (adjusted_over_raw > (1 + split) / 2)
+    suspected = (
+        (split == 1)
+        & (days >= MULTI_MONTH_GAP_DAYS)
+        & (raw_ratio >= REVERSE_SPLIT_RATIO)
+        & (np.abs(adjusted_over_raw - 1) <= UNADJUSTED_TOLERANCE)
+    )
+    hits = np.flatnonzero(recorded | suspected)
+    if len(hits):
+        listed = "; ".join(
+            f"{_day(index[i + 1])} (price x{raw_ratio[i]:.2f}, "
+            f"{'split recorded but not applied to adjusted prices' if recorded[i] else 'no split recorded, after a gap'})"
+            for i in hits[:MAX_LISTED]
+        )
+        findings.add(
+            "unadjusted_reverse_split",
+            f"Reverse splits missing from the adjusted prices ({len(hits)}): {listed}.",
+            blocking=False,
+            security_id=security_id,
+            symbol=symbol,
+        )
+
+
 def _inspect_bars(
     symbol: str,
     cache_dir: Path,
@@ -282,7 +416,7 @@ def _inspect_bars(
     require_raw: bool,
     security_id: str | None = None,
     blocking: bool = True,
-) -> tuple[pd.DataFrame, np.ndarray] | None:
+) -> tuple[pd.DataFrame, np.ndarray, dict[str, Any]] | None:
     def issue(code: str, message: str, *, optional: bool = False) -> None:
         findings.add(
             code,
@@ -298,6 +432,7 @@ def _inspect_bars(
         frame, quality, _ = normalize_development_bars(source, symbol, window.start, window.cut)
         raw = has_raw(frame)
         usable = tradable_mask(frame) if require_raw else _close_mask(frame)
+        provenance = _series_provenance(source.meta)
     except FileNotFoundError:
         issue("missing_cache", "Yahoo cache file is absent.")
         return None
@@ -335,7 +470,8 @@ def _inspect_bars(
     if not usable.any():
         issue("invalid_cache", "No usable pre-holdout prices.")
         return None
-    return frame, usable
+    _series_diagnostics(frame, usable, raw, symbol, security_id, findings)
+    return frame, usable, provenance
 
 
 def _close_mask(frame: pd.DataFrame) -> np.ndarray:
@@ -546,6 +682,7 @@ def _coverage(
         findings,
     )
     _validate_cache_keys(universe, mandatory_context | optional_context, cache_dir, findings)
+    _validate_symbol_starts(universe, window, findings)
     if findings.blockers:
         return
     required = _member_schedule(universe, window, findings)
@@ -578,11 +715,15 @@ def _coverage(
         if inspection is None:
             symbol_checks[symbol] = {"available": False}
             continue
-        frame, usable = inspection
+        frame, usable, provenance = inspection
         dates = window.price_dates.intersection(pd.DatetimeIndex(frame.index[usable]))
         priced[symbol] = window.price_dates.isin(dates)
         fingerprints[f"yahoo:{symbol}"] = _fingerprint(frame)
-        symbol_checks[symbol] = {"available": True, "prices": _date_summary(dates)}
+        symbol_checks[symbol] = {
+            "available": True,
+            "prices": _date_summary(dates),
+            **provenance,
+        }
         if symbol in mandatory_context or symbol in optional_context:
             symbol_checks[symbol].update(
                 _context_checks(symbol, frame, priced[symbol], benchmarks, window, findings)
