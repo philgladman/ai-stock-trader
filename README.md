@@ -272,7 +272,7 @@ Known limits that remain: yfinance is unofficial and its adjusted history change
 
 ## Phase 2 pre-registration and trial log
 
-[`src/trader/prereg/phase2.yaml`](src/trader/prereg/phase2.yaml) was locked on December 7, 2026. It ships inside the package. Changing locked candidate rules requires a new pre-registration and trial. Candidate config and code hashes are still placeholders pending the frozen runner.
+[`src/trader/prereg/phase2.yaml`](src/trader/prereg/phase2.yaml) was locked on December 7, 2026. It ships inside the package. Changing locked candidate rules requires a new pre-registration and trial. The candidate hashes were pinned on December 22, 2026: `candidate.config_hash: 95292238aa9ccddf` is `Phase2Spec.from_prereg().config_hash()`, the SHA-256 (first 16 hex characters) of the panel spec as sorted JSON, and `candidate.code_hash: b29de5fbafa9417a` is `trader.prereg.code_hash()`, which covers `src/trader` and `phase2.yaml` with the two hash fields read as `TBD_AT_LOCK`, so writing them in does not change it. The development bundle used for the Phase 2 design review is `dev-20261214b` (bundle id `ae62c13b632e63ee…`). Pinning the hashes does not enable registered scoring: the panel runner still reports `registered: false`, and holdout scoring stays locked until the repo owner enables it.
 
 | Item | Pre-registered value |
 | --- | --- |
