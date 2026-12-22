@@ -376,7 +376,15 @@ def cmd_phase2_dev(args: argparse.Namespace) -> int:
         print(f"WARNING {warning}")
     print("Back up the ledgers and MLflow store: trader backup create --upload")
     if args.json:
-        Path(args.json).write_text(json.dumps(report, indent=2, default=str))
+        try:
+            Path(args.json).write_text(json.dumps(report, indent=2, default=str))
+        except OSError as exc:
+            print(
+                f"trial #{report['trial_number']} WAS registered in ledgers/trials.jsonl, "
+                f"but writing {args.json} failed: {exc}",
+                file=sys.stderr,
+            )
+            return 1
     return 0
 
 

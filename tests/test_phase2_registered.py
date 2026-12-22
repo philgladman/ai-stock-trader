@@ -35,6 +35,11 @@ def _pin(monkeypatch, *, dsr_min=None, p_max=None, **changes):
     pinned = replace(pre, raw=raw)
     for mod in (registered, spec_mod):
         monkeypatch.setattr(mod, "load_prereg", lambda path=None: pinned)
+    # Keep synthetic runs fast without a public n_random override on the registered runner.
+    real = registered.run_phase2_panel
+    monkeypatch.setattr(
+        registered, "run_phase2_panel", lambda bundle, spec: real(bundle, spec, n_random=N_RANDOM)
+    )
     return pinned
 
 
@@ -48,7 +53,7 @@ def _ledger():
 
 
 def _run(world, **kw):
-    return run_registered_phase2_dev(world["bundle"], n_random=N_RANDOM, **kw)
+    return run_registered_phase2_dev(world["bundle"], **kw)
 
 
 def _holdout_untouched(ledgers):
@@ -115,15 +120,17 @@ def test_gate_verdicts(world, monkeypatch, dsr_min, p_max, passed):
     assert rep["mlflow_run_id"] is None and len(_ledger()) == 1
 
 
-def test_mlflow_failure_keeps_the_ledger_record(world, locked, monkeypatch, capsys):
+def test_mlflow_failure_keeps_the_ledger_record(world, locked, monkeypatch):
     def boom(*args, **kwargs):
         raise RuntimeError("store unavailable")
 
     monkeypatch.setattr(registered, "_log_mlflow", boom)
     rep = _run(world)
     assert len(_ledger()) == 1 and rep["registered"] is True and rep["mlflow_run_id"] is None
-    assert "MLflow logging failed" in rep["warnings"][0]
-    assert "MLflow logging failed" in capsys.readouterr().err
+    assert rep["warnings"] == [
+        f"trial #{rep['trial_number']} is in the ledger, but MLflow logging failed: "
+        "RuntimeError: store unavailable"
+    ]
 
 
 def test_cli_runs_registered_trial_and_refuses_bad_input(
@@ -131,9 +138,6 @@ def test_cli_runs_registered_trial_and_refuses_bad_input(
 ):
     out = tmp_path / "report.json"
     args = ["phase2-dev", "--bundle", str(world["bundle"]), "--no-tracking"]
-    monkeypatch.setattr(registered, "run_registered_phase2_dev",
-                        lambda bundle, tracking: run_registered_phase2_dev(
-                            bundle, tracking=tracking, n_random=N_RANDOM))  # fmt: skip
     assert cli.main([*args, "--json", str(out)]) == 0
     printed = capsys.readouterr().out
     assert "trial #15" in printed and "gates: " in printed
@@ -142,3 +146,17 @@ def test_cli_runs_registered_trial_and_refuses_bad_input(
     assert cli.main(args) == 2 and "already" in capsys.readouterr().err
     for refused in (["holdout"], ["evaluate", "--phase2"], ["train", "--include-holdout"]):
         assert cli.main(refused) == 2
+
+
+def test_cli_reports_a_failed_json_write_after_the_trial_was_registered(
+    world, locked, capsys, tmp_path
+):
+    out = tmp_path / "missing" / "report.json"  # parent does not exist, so the write fails
+    code = cli.main(
+        ["phase2-dev", "--bundle", str(world["bundle"]), "--no-tracking", "--json", str(out)]
+    )
+    captured = capsys.readouterr()
+    assert code == 1 and "Traceback" not in captured.err
+    assert "trial #15 WAS registered in ledgers/trials.jsonl" in captured.err
+    assert f"writing {out} failed: " in captured.err
+    assert len(_ledger()) == 1

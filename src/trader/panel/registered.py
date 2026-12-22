@@ -13,7 +13,6 @@ It never reads, claims or scores the holdout.
 
 from __future__ import annotations
 
-import sys
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -85,17 +84,14 @@ def _log_mlflow(report: dict[str, Any], spec: Phase2Spec) -> str | None:
         return run.run_id
 
 
-def run_registered_phase2_dev(
-    bundle: Path, *, tracking: bool = True, n_random: int | None = None
-) -> dict[str, Any]:
+def run_registered_phase2_dev(bundle: Path, *, tracking: bool = True) -> dict[str, Any]:
     """Run and register the locked Phase 2 candidate on the development bundle.
 
-    ``n_random`` only shortens the random-portfolio draws in synthetic tests; the CLI
-    never sets it, so a registered run uses the locked ``spec.n_random``.
+    Always uses the locked ``spec.n_random`` random portfolios; there is no override.
     """
     spec = Phase2Spec.from_prereg()
     manifest = _check_preflight(spec)
-    run = run_phase2_panel(bundle, spec, n_random=n_random)
+    run = run_phase2_panel(bundle, spec)
     excess = run.base.excess_returns
     inputs = dsr_inputs(
         collect_trials(), {(spec.config_hash(), TICKER): sharpe_of_returns(excess)}, PHASE2
@@ -147,5 +143,4 @@ def run_registered_phase2_dev(
                 f"{type(exc).__name__}: {exc}"
             )
             report["warnings"].append(warning)
-            print(f"WARNING {warning}", file=sys.stderr)
     return redact(report)
