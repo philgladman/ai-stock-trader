@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sys
 from multiprocessing import get_context
@@ -84,6 +85,35 @@ def test_prereg_values_are_the_locked_ones():
     assert conf["require_net_return_above_cash"] is True
     assert conf["require_above_random_median"] is True
     assert conf["failure_stops_project"] is True
+
+
+HEX16 = re.compile(r"[0-9a-f]{16}")
+
+
+def test_locked_candidate_hashes_are_pinned_16_hex():
+    # Format only: equality with the live hashes is deliberately not asserted, because
+    # any later code change is a new trial, not a CI failure.
+    cand = load_prereg().raw["candidate"]
+    assert HEX16.fullmatch(str(cand["config_hash"]))
+    assert HEX16.fullmatch(str(cand["code_hash"]))
+
+
+def test_code_hash_ignores_the_lock_fields_but_not_other_prereg_edits(tmp_path, monkeypatch):
+    import trader.prereg as prereg
+
+    text = prereg.PREREG_FILE.read_text()
+    locked = prereg.code_hash()
+    placeholders = re.sub(r"(?m)^(  (?:config_hash|code_hash):[ \t]+)\S+", r"\1TBD_AT_LOCK", text)
+    assert placeholders != text  # the committed file carries real hashes
+    edited = text.replace("top_k: 50", "top_k: 40")
+    assert edited != text
+    for name, content, same in [("a", placeholders, True), ("b", edited, False)]:
+        pkg = tmp_path / name / "trader"
+        shutil.copytree(prereg.PREREG_DIR.parent, pkg, ignore=shutil.ignore_patterns("__pycache__"))
+        (pkg / "prereg" / "phase2.yaml").write_text(content)
+        monkeypatch.setattr(prereg, "PREREG_DIR", pkg / "prereg")
+        monkeypatch.setattr(prereg, "PREREG_FILE", pkg / "prereg" / "phase2.yaml")
+        assert (prereg.code_hash() == locked) is same
 
 
 def test_embargo_between_dev_end_and_holdout_is_21_sessions():

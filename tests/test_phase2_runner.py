@@ -168,6 +168,19 @@ def test_spec_reads_every_locked_value():
     assert len(spec.stock_features) == 14 and len(spec.market_features) == 4
 
 
+def test_config_hash_tracks_spec_values_not_lock_fields(tmp_path):
+    import yaml
+
+    spec = Phase2Spec.from_prereg()
+    assert spec.config_hash() == Phase2Spec.from_prereg().config_hash()
+    assert replace(spec, top_k=40).config_hash() != spec.config_hash()
+    raw = yaml.safe_load(load_prereg().path.read_text())
+    raw["candidate"]["config_hash"] = raw["candidate"]["code_hash"] = "TBD_AT_LOCK"
+    p = tmp_path / "phase2.yaml"
+    p.write_text(yaml.safe_dump(raw))
+    assert Phase2Spec.from_prereg(load_prereg(p)).config_hash() == spec.config_hash()
+
+
 def test_spec_refuses_unimplemented_mechanics():
     pre = load_prereg()
     raw = deepcopy(pre.raw)

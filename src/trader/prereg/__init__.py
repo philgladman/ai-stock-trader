@@ -15,6 +15,7 @@ import hashlib
 import importlib.metadata
 import json
 import platform
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -80,24 +81,33 @@ def repo_root(start: Path | None = None) -> Path | None:
     return None
 
 
-def _sha256_files(files: list[Path], base: Path) -> str:
-    h = hashlib.sha256()
-    for f in sorted(files):
-        h.update(f.relative_to(base).as_posix().encode() + b"\0")
-        h.update(hashlib.sha256(f.read_bytes()).digest())
-    return h.hexdigest()[:16]
+# ``candidate.config_hash`` / ``candidate.code_hash`` in phase2.yaml are written at lock
+# time, so they are hashed as their pre-lock placeholder and cannot change the hash.
+_LOCK_VALUES = re.compile(rb"(?m)^(  (?:config_hash|code_hash):[ \t]+)\S+")
+
+
+def _hashed_bytes(path: Path) -> bytes:
+    blob = path.read_bytes()
+    if path == PREREG_FILE:
+        blob = _LOCK_VALUES.sub(rb"\1TBD_AT_LOCK", blob)
+    return blob
 
 
 def code_hash() -> str:
     """Hash of the ``src/trader`` sources and the pre-registration: the code part of a
-    trial key. The committed trial ledger is data, not code, so it is left out."""
+    trial key. The committed trial ledger is data, not code, so it is left out. The two
+    lock-time hash fields in ``phase2.yaml`` are hashed as ``TBD_AT_LOCK``."""
     pkg = PREREG_DIR.parent
     files = [
         p
         for p in pkg.rglob("*")
         if p.suffix in (".py", ".yaml") and p.is_file() and "__pycache__" not in p.parts
     ]
-    return _sha256_files(files, pkg)
+    h = hashlib.sha256()
+    for f in sorted(files):
+        h.update(f.relative_to(pkg).as_posix().encode() + b"\0")
+        h.update(hashlib.sha256(_hashed_bytes(f)).digest())
+    return h.hexdigest()[:16]
 
 
 def _git(root: Path, *args: str) -> str | None:

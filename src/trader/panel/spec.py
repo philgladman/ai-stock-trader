@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import hashlib
+import json
+from dataclasses import asdict, dataclass
 from datetime import date
 from typing import Any
 
@@ -115,6 +117,11 @@ class Phase2Spec:
             raise ValueError("need window_start < first_oos <= dev_oos_end < cut")
         if self.top_k < 1 or not 0 <= self.delisting_haircut <= 1 or self.leverage != 1.0:
             raise ValueError("invalid top_k, haircut or leverage")
+
+    def config_hash(self) -> str:
+        """First 16 hex chars of SHA-256 over the spec as sorted JSON (dates ISO)."""
+        blob = json.dumps(asdict(self), sort_keys=True, default=str).encode()
+        return hashlib.sha256(blob).hexdigest()[:16]
 
     @property
     def weight(self) -> float:
