@@ -15,6 +15,7 @@ can be cross-referenced. Everything sent to MLflow is redacted first
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import numbers
@@ -26,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from trader import __version__
-from trader.config import Config
+from trader.config import Config, TrackingConfig
 from trader.redact import redact, redact_uri
 
 log = logging.getLogger(__name__)
@@ -40,12 +41,12 @@ def display_uri(cfg: Config) -> str:
 
 
 def resolve_uri(cfg: Config) -> str:
-    if cfg.tracking.uri:
-        return cfg.tracking.uri
+    return _resolve(cfg.tracking.uri, cfg.tracking.dir)
+
+
+def _resolve(uri: str | None, directory: Path) -> str:
     env = os.environ.get("MLFLOW_TRACKING_URI")
-    if env:
-        return env
-    return f"sqlite:///{(Path(cfg.tracking.dir) / 'mlflow.db').resolve()}"
+    return uri or env or "sqlite:///" + str((Path(directory) / "mlflow.db").resolve())
 
 
 def _flatten(d: Mapping[str, Any], prefix: str = "") -> dict[str, str]:
@@ -108,21 +109,23 @@ class RunLogger:
 
 
 @contextmanager
-def tracked_run(cfg: Config, kind: str, **tags: Any) -> Iterator[RunLogger]:
-    """Open an MLflow run for ``kind`` (evaluate | holdout | train)."""
-    if not cfg.tracking.enabled:
+def _open_run(
+    tracking: TrackingConfig, kind: str, run_name: str, params: Mapping[str, Any], tags: dict
+) -> Iterator[RunLogger]:
+    """Open an MLflow run in the configured store and log ``params`` and ``tags``."""
+    if not tracking.enabled:
         yield RunLogger()
         return
     os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
     import mlflow
 
-    uri = resolve_uri(cfg)
-    default_store = not cfg.tracking.uri and not os.environ.get("MLFLOW_TRACKING_URI")
+    uri = _resolve(tracking.uri, tracking.dir)
+    default_store = not tracking.uri and not os.environ.get("MLFLOW_TRACKING_URI")
     if default_store:
-        Path(cfg.tracking.dir).mkdir(parents=True, exist_ok=True)
+        Path(tracking.dir).mkdir(parents=True, exist_ok=True)
     mlflow.set_tracking_uri(uri)
     client = mlflow.MlflowClient()
-    exp = client.get_experiment_by_name(cfg.tracking.experiment)
+    exp = client.get_experiment_by_name(tracking.experiment)
     if exp is not None:
         exp_id = exp.experiment_id
     else:
@@ -132,22 +135,39 @@ def tracked_run(cfg: Config, kind: str, **tags: Any) -> Iterator[RunLogger]:
             # default to ./mlruns relative to the current directory).
             db_path = Path(uri.removeprefix("sqlite:///"))
             artifact_location = (db_path.parent / "artifacts").resolve().as_uri()
-        exp_id = client.create_experiment(
-            cfg.tracking.experiment, artifact_location=artifact_location
-        )
-    run_name = f"{kind}-{cfg.experiment_hash()}"
+        exp_id = client.create_experiment(tracking.experiment, artifact_location=artifact_location)
     with mlflow.start_run(experiment_id=exp_id, run_name=run_name) as run:
         logger = RunLogger(mlflow, run.info.run_id)
-        safe_config = cfg.safe_dump()
-        mlflow.log_params(_flatten({k: v for k, v in safe_config.items() if k != "tracking"}))
-        logger.tags(
-            {
-                "kind": kind,
-                "experiment_hash": cfg.experiment_hash(),
-                "trader_version": __version__,
-                "tickers": ",".join(cfg.tickers),
-                **tags,
-            }
-        )
+        mlflow.log_params(_flatten(params))
+        logger.tags({"kind": kind, "trader_version": __version__, **tags})
+        yield logger
+
+
+@contextmanager
+def tracked_run(cfg: Config, kind: str, **tags: Any) -> Iterator[RunLogger]:
+    """Open an MLflow run for ``kind`` (evaluate | holdout | train)."""
+    safe_config = cfg.safe_dump()
+    with _open_run(
+        cfg.tracking,
+        kind,
+        f"{kind}-{cfg.experiment_hash()}",
+        {k: v for k, v in safe_config.items() if k != "tracking"},
+        {
+            "experiment_hash": cfg.experiment_hash(),
+            "tickers": ",".join(cfg.tickers),
+            **tags,
+        },
+    ) as logger:
         logger.json(safe_config, "config.json")
         yield logger
+
+
+@contextmanager
+def tracked_panel_run(kind: str, spec: Mapping[str, Any], **tags: Any) -> Iterator[RunLogger]:
+    """Open an MLflow run for a Phase 2 panel run, with the default tracking store."""
+    params = json.loads(json.dumps(dict(spec), default=str))
+    with _open_run(
+        TrackingConfig(), kind, f"{kind}-{tags.get('config_hash')}", params, tags
+    ) as run:
+        run.json(params, "spec.json")
+        yield run

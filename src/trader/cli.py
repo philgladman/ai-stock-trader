@@ -346,6 +346,48 @@ def cmd_prepare_phase2(args: argparse.Namespace) -> int:
     return 1 if report["blockers"] else 0
 
 
+def cmd_phase2_dev(args: argparse.Namespace) -> int:
+    from trader.panel.registered import RegisteredRunRefused, run_registered_phase2_dev
+
+    try:
+        report = run_registered_phase2_dev(args.bundle, tracking=not args.no_tracking)
+    except RegisteredRunRefused as exc:
+        print(f"registered Phase 2 dev run refused: {exc}", file=sys.stderr)
+        return 2
+    g = report["gates"]
+    verdict = "PASS" if g["passed"] else "FAIL"
+    print(f"Registered Phase 2 dev trial #{report['trial_number']} on bundle {report['bundle_id']}")
+    print(
+        f"OOS {report['oos_start']} -> {report['oos_end']}: strategy "
+        f"{report['oos_strat_total_return'] * 100:+.2f}%, SPY "
+        f"{report.get('oos_spy_total_return', float('nan')) * 100:+.2f}%, cash "
+        f"{report['oos_cash_total_return'] * 100:+.2f}%"
+    )
+    print(
+        f"DSR (phase2 only, headline) {report['dsr']:.3f}; all trials {report['dsr_all_trials']:.3f}; "
+        f"random-portfolio p {report['random_p_value']:.3f} ({report['random_draws']} draws)"
+    )
+    for name in ("dsr_at_least_min", "beats_spy", "random_p_below_max"):
+        print(f"  gate {name}: {'pass' if g[name] else 'fail'}")
+    print(f"gates: {verdict}. The holdout was not read, claimed or scored.")
+    if report["mlflow_run_id"]:
+        print(f"MLflow run {report['mlflow_run_id']}")
+    for warning in report["warnings"]:
+        print(f"WARNING {warning}")
+    print("Back up the ledgers and MLflow store: trader backup create --upload")
+    if args.json:
+        try:
+            Path(args.json).write_text(json.dumps(report, indent=2, default=str))
+        except OSError as exc:
+            print(
+                f"trial #{report['trial_number']} WAS registered in ledgers/trials.jsonl, "
+                f"but writing {args.json} failed: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+    return 0
+
+
 def _backup_root(args: argparse.Namespace) -> Path:
     if args.root is not None:
         return Path(args.root)
@@ -542,6 +584,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp.add_argument("--json", action="store_true", help="print a strict JSON report")
     sp.set_defaults(func=cmd_prepare_phase2)
+    sp = sub.add_parser(
+        "phase2-dev",
+        help="run and register the locked Phase 2 candidate on a development bundle",
+        description=(
+            "Registered Phase 2 development trial: checks the pinned phase2.yaml hashes and a "
+            "clean git tree, refuses a second Phase 2 trial, runs the locked panel, appends the "
+            "trial to ledgers/trials.jsonl and logs it to MLflow. Never touches the holdout."
+        ),
+    )
+    sp.add_argument("--bundle", type=Path, required=True, help="bundle from trader prepare-phase2")
+    sp.add_argument("--json", type=Path, help="also write the full report to this JSON file")
+    sp.add_argument("--no-tracking", action="store_true", help="skip MLflow logging")
+    sp.set_defaults(func=cmd_phase2_dev)
     _add_backup_parser(sub)
     return p
 
