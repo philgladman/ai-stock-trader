@@ -6,8 +6,7 @@ selects the top K every 20 sessions with replacement, replays one portfolio ledg
 when present) bought and held on the same sessions through the same ledger, all-cash,
 and matched random portfolios. It never reads the holdout, never appends a trial and
 never logs to MLflow: the report says ``registered: false`` and its gate preview is
-informational until the candidate's config, code and input hashes are pinned in
-``prereg/phase2.yaml`` and the repo owner enables registered scoring.
+informational: the registered development trial is ``trader.panel.registered``.
 """
 
 from __future__ import annotations

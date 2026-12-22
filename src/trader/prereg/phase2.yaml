@@ -44,7 +44,7 @@ candidate:
   features: DEFAULT_FEATURES                 # 18; 14 stock-level ranked per date, 4 market-level raw
   refit: annual_expanding
   config_hash: 95292238aa9ccddf  # Phase2Spec.from_prereg().config_hash(): sorted JSON of the spec
-  code_hash: b29de5fbafa9417a    # trader.prereg.code_hash(): src/trader + phase2.yaml, these two fields as TBD_AT_LOCK
+  code_hash: 5fa908dff980e237    # trader.prereg.code_hash(): src/trader + phase2.yaml, these two fields as TBD_AT_LOCK
 
 label:
   horizon_sessions: 20          # kept by reasoning (matches the 20-session rebalance), not searched

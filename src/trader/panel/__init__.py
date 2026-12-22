@@ -1,4 +1,4 @@
-"""Phase 2 cross-sectional panel research runner (exploratory until the candidate is frozen).
+"""Phase 2 cross-sectional panel runner.
 
 The modules implement the locked mechanics in ``prereg/phase2.yaml`` as a library:
 
@@ -9,10 +9,12 @@ The modules implement the locked mechanics in ``prereg/phase2.yaml`` as a librar
 * ``portfolio``: one multi-asset ledger on raw prices with costs, DTB3 cash and the
   delisting stress haircut;
 * ``runner``: SPY on the same sessions, matched random portfolios and the summary.
+  Library runs are exploratory (``registered: false``) and log nothing;
+* ``registered``: the registered development trial (``trader phase2-dev``), which
+  checks the pinned candidate hashes, appends the one Phase 2 trial to the ledger and
+  logs it to MLflow.
 
-Nothing here scores the holdout, appends a trial or logs to MLflow. Every report is
-labelled exploratory (``registered: false``) until the repo owner freezes the
-candidate hashes and confirms durable ledger backups.
+Nothing here scores the holdout.
 """
 
 from trader.panel.runner import run_phase2_panel

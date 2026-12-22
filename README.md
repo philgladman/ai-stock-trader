@@ -17,7 +17,7 @@ src/trader/
   dataset.py         features + labels + bars for one ticker
   backtest/          ledger.py (one continuous OOS ledger, random portfolios), engine.py (per-window fills), costs.py, metrics.py (incl. PSR / deflated Sharpe)
   evaluate.py        exploratory walk-forward, development training + model card
-  panel/             Phase 2 cross-sectional runner (exploratory library): spec.py, bundle.py, signals.py, portfolio.py, runner.py
+  panel/             Phase 2 cross-sectional runner: spec.py, bundle.py, signals.py, portfolio.py, runner.py (exploratory library), registered.py (`trader phase2-dev`)
   trials.py          fixed trial ledger and DSR trial counts
   holdout_guard.py   one-shot claim and result tracking for a future frozen runner
   preflight.py       offline Phase 2 development data coverage checks
@@ -71,7 +71,15 @@ pytest && ruff check . && ruff format --check . && mypy
 - **Portfolio:** On each 20-session rebalance, takes the top 50 eligible names (point-in-time member, a bar on the decision date, 252 bars of history, raw close of at least $5, 60-bar median dollars actually traded of at least $10M; see Phase 2 design decisions). A pick with no bar on the entry session is replaced by the next-ranked name. One ledger trades raw prices with splits and reinvested dividends, charges 10 bps per side, and accrues DTB3 on idle cash. An exit with no bar is carried to the next open. A position whose bars end is liquidated at its last close, and a report-only run takes the 30% delisting haircut on those proceeds. A second report-only run charges 20 bps per side.
 - **Comparisons:** SPY (and RSP when the bundle has it) are bought and held on the same sessions through the same ledger. The report also gives all-cash and 1,000 matched random portfolios (same dates, holding periods, names held and turnover, drawn from each date's eligible pool). The headline DSR is the exploratory all-trials DSR. The gate preview is informational only.
 
-It never reads the holdout, never appends a trial and never logs to MLflow. Registered scoring stays locked until the candidate's config and code hashes are pinned and durable ledger backups are confirmed.
+It never reads the holdout, never appends a trial and never logs to MLflow.
+
+### Registered Phase 2 development run
+
+`trader phase2-dev --bundle <dir> [--json PATH] [--no-tracking]` runs the locked candidate once on a verified `trader prepare-phase2` bundle and registers it as the Phase 2 trial (`trials.target_n: 1`). Before running anything it refuses, without writing to the ledger, if the git working tree has uncommitted changes, if the live `trader.prereg.code_hash()` or `Phase2Spec.from_prereg().config_hash()` differs from `candidate.code_hash` / `candidate.config_hash` in `phase2.yaml`, or if the trial ledgers already hold a `trial_class: "phase2"` record. It uses the locked 1,000 matched random portfolios.
+
+The trial is scored as `phase2`, so the headline DSR is `dsr_phase2_only`; `dsr_all_trials` is reported too. The three locked gates are then checked: DSR at least 0.95 after costs and in excess of cash, net total return above SPY buy and hold, and matched random-portfolio p below 0.05. The record (`ticker: "PANEL"`, `experiment` = config hash, code hash, bundle id, run manifest and gates) is appended to `ledgers/trials.jsonl` first. Then the run is logged to MLflow (tags `kind: phase2-dev`, `bundle_id`, `code_hash`, `config_hash`, `trial_class`, `trial_number`, plus the JSON report). If MLflow fails, the command warns and keeps the ledger record. The report says `registered: true`.
+
+Back up afterwards with `trader backup create --upload`. The command never reads, claims or scores the holdout: `trader evaluate --phase2`, `trader holdout` and `trader train --include-holdout` still refuse. A holdout confirmation needs a dev pass and the repo owner's approval.
 
 Optional: `pre-commit install` runs the hygiene hooks, gitleaks (on staged changes), ruff and mypy on every commit (`pre-commit run --all-files` to check everything; `pre-commit run gitleaks-history --hook-stage manual --all-files` scans the whole git history). Secret rules are gitleaks' defaults plus Alpaca key IDs and secrets (`.gitleaks.toml`).
 
@@ -184,7 +192,7 @@ The assembly step that reads the private `sp500-data` dataset is not in the repo
 
 ### Phase 2 design decisions
 
-Five design choices in the panel runner were reviewed before the `phase2.yaml` hashes are locked. The repo owner asked for each to be settled on the evidence and then built in. Four stay as they were; one (dollar volume) changes. None of this changes a pre-registered number. The measurements below come from the `ae62c13b…` development bundle and only count eligibility, labels and returns across names. No strategy was backtested and no trial was run.
+Five design choices in the panel runner were reviewed before the `phase2.yaml` hashes were locked. The repo owner asked for each to be settled on the evidence and then built in. Four stay as they were; one (dollar volume) changes. None of this changes a pre-registered number. The measurements below come from the `ae62c13b…` development bundle and only count eligibility, labels and returns across names. No strategy was backtested and no trial was run.
 
 | # | Choice | Decision |
 | --- | --- | --- |
@@ -272,7 +280,7 @@ Known limits that remain: yfinance is unofficial and its adjusted history change
 
 ## Phase 2 pre-registration and trial log
 
-[`src/trader/prereg/phase2.yaml`](src/trader/prereg/phase2.yaml) was locked on December 7, 2026. It ships inside the package. Changing locked candidate rules requires a new pre-registration and trial. The candidate hashes were pinned on December 22, 2026: `candidate.config_hash: 95292238aa9ccddf` is `Phase2Spec.from_prereg().config_hash()`, the SHA-256 (first 16 hex characters) of the panel spec as sorted JSON, and `candidate.code_hash: b29de5fbafa9417a` is `trader.prereg.code_hash()`, which covers `src/trader` and `phase2.yaml` with the two hash fields read as `TBD_AT_LOCK`, so writing them in does not change it. The development bundle used for the Phase 2 design review is `dev-20261214b` (bundle id `ae62c13b632e63ee…`). Pinning the hashes does not enable registered scoring: the panel runner still reports `registered: false`, and holdout scoring stays locked until the repo owner enables it.
+[`src/trader/prereg/phase2.yaml`](src/trader/prereg/phase2.yaml) was locked on December 7, 2026. It ships inside the package. Changing locked candidate rules requires a new pre-registration and trial. The candidate hashes were pinned on December 22, 2026: `candidate.config_hash: 95292238aa9ccddf` is `Phase2Spec.from_prereg().config_hash()`, the SHA-256 (first 16 hex characters) of the panel spec as sorted JSON, and `candidate.code_hash: 5fa908dff980e237` is `trader.prereg.code_hash()`, which covers `src/trader` and `phase2.yaml` with the two hash fields read as `TBD_AT_LOCK`, so writing them in does not change it. The development bundle used for the Phase 2 design review is `dev-20261214b` (bundle id `ae62c13b632e63ee…`). `trader phase2-dev` checks both pinned hashes before it registers the development trial. The library call `run_phase2_panel` stays exploratory (`registered: false`), and holdout scoring stays locked.
 
 | Item | Pre-registered value |
 | --- | --- |
